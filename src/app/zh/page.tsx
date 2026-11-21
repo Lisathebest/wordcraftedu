@@ -7,7 +7,8 @@ import { joiningWords, sentenceStructures, tenseHelp } from "@/data/chinese-refe
 import { BingoBoard } from "@/app/bingo-board";
 import { FeedbackPanel } from "@/app/feedback-panel";
 import { createBingoProgress, markBingoWords } from "@/lib/bingo";
-import { buildFallbackScaffold } from "@/lib/chinese-scaffold";
+import { getBingoAnimationDuration, prefersReducedMotion } from "@/lib/bingo-animation";
+import { assembleScaffoldChunks, buildFallbackScaffold } from "@/lib/chinese-scaffold";
 import { loadHideImagesUntilClick, saveHideImagesUntilClick } from "@/lib/storage";
 import { WordImagePreview } from "@/app/word-image-preview";
 import type { ChineseLevel, ChinesePracticeMode, ChineseVocabularyWord, ScaffoldResponse } from "@/types/chinese-learning";
@@ -73,6 +74,9 @@ export default function ChineseLearningPage() {
   const [imagePreviewWord, setImagePreviewWord] = useState<ChineseVocabularyWord | null>(null);
   const [revealedMeaningId, setRevealedMeaningId] = useState<string | null>(null);
   const meaningHoldTimer = useRef<number | null>(null);
+  const scaffoldRevision = useRef(0);
+  const evaluationRevision = useRef(0);
+  const advanceTimer = useRef<number | null>(null);
 
   useEffect(() => {
     const saved = Number(window.localStorage.getItem(RECOMMENDATION_KEY));
@@ -80,25 +84,43 @@ export default function ChineseLearningPage() {
     setHideImagesUntilClick(loadHideImagesUntilClick());
     return () => {
       if (meaningHoldTimer.current !== null) window.clearTimeout(meaningHoldTimer.current);
+      if (advanceTimer.current !== null) window.clearTimeout(advanceTimer.current);
+      scaffoldRevision.current += 1;
+      evaluationRevision.current += 1;
     };
   }, []);
 
   const hand = remaining.slice(0, 4);
   const selectedWords = useMemo(() => selectedIds.map((id) => hand.find((word) => word.id === id)).filter((word): word is ChineseVocabularyWord => Boolean(word)), [selectedIds, hand]);
   const structure = scaffold ? sentenceStructures.find((item) => item.id === scaffold.structureId) : null;
-  const assembledSentence = arrangedChunks.map((chunk) => chunk.text).join(" ");
+  const assembledSentence = assembleScaffoldChunks(arrangedChunks.map((chunk) => chunk.text));
+  const advancing = feedback?.valid === true;
   const progress = Math.min(completed.length, goal);
   const bingoWords = useMemo(() => [...completed, ...remaining], [completed, remaining]);
 
+  const clearEvaluation = () => {
+    evaluationRevision.current += 1;
+    setFeedback(null);
+    setChecking(false);
+    if (advanceTimer.current !== null) window.clearTimeout(advanceTimer.current);
+    advanceTimer.current = null;
+  };
+
+  const clearScaffold = () => {
+    scaffoldRevision.current += 1;
+    setLoadingScaffold(false);
+    setScaffold(null);
+    setChunkBank([]);
+    setArrangedChunks([]);
+    clearEvaluation();
+  };
+
   const resetAttempt = () => {
+    clearScaffold();
     setSelectedIds([]);
     setChineseSentence("");
     setEnglishSentence("");
-    setScaffold(null);
     setScaffoldOpen(false);
-    setChunkBank([]);
-    setArrangedChunks([]);
-    setFeedback(null);
     setFirstTry(true);
   };
 
@@ -113,11 +135,21 @@ export default function ChineseLearningPage() {
   };
 
   const toggleWord = (id: string) => {
+    if (advancing) return;
     setSelectedIds((current) => current.includes(id) ? current.filter((item) => item !== id) : current.length < 4 ? [...current, id] : current);
-    setScaffold(null);
-    setChunkBank([]);
-    setArrangedChunks([]);
-    setFeedback(null);
+    clearScaffold();
+    setFirstTry(true);
+  };
+
+  const updateChineseSentence = (value: string) => {
+    setChineseSentence(value);
+    clearScaffold();
+    setFirstTry(true);
+  };
+
+  const updateEnglishSentence = (value: string) => {
+    setEnglishSentence(value);
+    clearEvaluation();
   };
 
   const clearMeaningHold = () => {
@@ -150,12 +182,14 @@ export default function ChineseLearningPage() {
   };
 
   const getScaffold = async () => {
-    if (!selectedWords.length || !chineseSentence.trim() || loadingScaffold) return;
+    if (!selectedWords.length || !chineseSentence.trim() || loadingScaffold || advancing) return;
+    clearScaffold();
+    const revision = scaffoldRevision.current;
     setLoadingScaffold(true);
-    setFeedback(null);
     try {
       const response = await fetch("/api/generate-scaffold", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chineseSentence, targetWordIds: selectedIds, mode }) });
       const payload = await response.json() as ScaffoldResponse & { error?: string };
+      if (revision !== scaffoldRevision.current) return;
       if (!response.ok) throw new Error(payload.error || "暂时不能生成提示。");
       setScaffold(payload);
       setScaffoldOpen(true);
@@ -163,6 +197,7 @@ export default function ChineseLearningPage() {
       setArrangedChunks([]);
       if (mode === "independent") setReferenceOpen(true);
     } catch (error) {
+      if (revision !== scaffoldRevision.current) return;
       // Keep the learning loop usable even if the route itself is unavailable.
       // The server normally returns this same deterministic fallback when an AI provider times out.
       const fallback = buildFallbackScaffold(chineseSentence, selectedIds, mode);
@@ -172,10 +207,16 @@ export default function ChineseLearningPage() {
       setArrangedChunks([]);
       setFeedback({ valid: false, confidence: 1, reason: "AI 提示暂时不可用，已切换到基础词库提示。", correctedSentence: "", relationshipSummary: error instanceof Error ? error.message : "", source: "rules", provisional: false });
       if (mode === "independent") setReferenceOpen(true);
-    } finally { setLoadingScaffold(false); }
+    } finally {
+      if (revision === scaffoldRevision.current) setLoadingScaffold(false);
+    }
   };
 
   const moveChunk = (chunk: Chunk, destination: "bank" | "answer", position?: number) => {
+    if (advancing) return;
+    const existing = [...chunkBank, ...arrangedChunks].find((item) => item.id === chunk.id && item.text === chunk.text);
+    if (!existing) return;
+    clearEvaluation();
     setChunkBank((current) => current.filter((item) => item.id !== chunk.id));
     setArrangedChunks((current) => current.filter((item) => item.id !== chunk.id));
     if (destination === "bank") setChunkBank((current) => [...current, chunk]);
@@ -194,26 +235,38 @@ export default function ChineseLearningPage() {
 
   const submitSentence = async () => {
     const sentence = (mode === "beginner" ? assembledSentence : englishSentence).trim();
-    if (!sentence || !selectedWords.length || checking) return;
+    if (!sentence || !selectedWords.length || checking || advancing) return;
+    const revision = ++evaluationRevision.current;
     setChecking(true);
+    setFeedback(null);
     let result: EvaluationResult;
     try {
-      const response = await fetch("/api/evaluate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sentence, inputMethod: "text", targetWords: selectedWords.map((word) => word.word), gradeBand: "4", feedbackLanguage: "zh-CN" }) });
+      const response = await fetch("/api/evaluate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sentence, inputMethod: "text", targetWords: selectedWords.map((word) => word.word), gradeBand: "4", feedbackLanguage: "zh-CN", ...(mode === "beginner" ? { wordBlocks: scaffold?.chunks } : {}) }) });
       if (!response.ok) throw new Error("check unavailable");
       result = await response.json() as EvaluationResult;
     } catch { result = localCheck(sentence, selectedWords); }
+    // An answer belongs only to the exact attempt that was submitted.
+    if (revision !== evaluationRevision.current) return;
     setFeedback(result);
+    if (!result.valid) {
+      setChecking(false);
+      if (!result.needsScaffoldRefresh) setFirstTry(false);
+      return;
+    }
     setChecking(false);
-    if (!result.valid) { setFirstTry(false); return; }
 
     const newlyCompleted = selectedWords.filter((word) => !completed.some((item) => item.id === word.id));
     const nextCompleted = [...completed, ...newlyCompleted];
     const nextRemaining = remaining.filter((word) => !selectedIds.includes(word.id));
     if (firstTry) setFirstTryWords((count) => count + newlyCompleted.length);
     setCompleted(nextCompleted);
-    setBingoProgress((current) => markBingoWords(current, selectedIds, nextRemaining.map((word) => word.id)));
+    const nextBingoProgress = markBingoWords(bingoProgress, selectedIds, nextRemaining.map((word) => word.id));
+    const bingoAnimationDuration = getBingoAnimationDuration(bingoProgress, nextBingoProgress, prefersReducedMotion());
+    setBingoProgress(nextBingoProgress);
     setRemaining(nextRemaining);
-    window.setTimeout(() => {
+    advanceTimer.current = window.setTimeout(() => {
+      advanceTimer.current = null;
+      if (revision !== evaluationRevision.current) return;
       if (nextCompleted.length >= goal) {
         const accuracy = (firstTryWords + (firstTry ? newlyCompleted.length : 0)) / nextCompleted.length;
         if (goal >= 10) {
@@ -223,11 +276,11 @@ export default function ChineseLearningPage() {
         }
         setPhase("summary");
       } else resetAttempt();
-    }, 650);
+    }, Math.max(650, bingoAnimationDuration + 140));
   };
 
   const useStructure = (pattern: string) => {
-    setEnglishSentence(pattern);
+    if (mode === "independent") updateEnglishSentence(pattern);
     setReferenceOpen(false);
   };
 
@@ -269,13 +322,13 @@ export default function ChineseLearningPage() {
     </div>}
 
     {phase === "practice" && <div className={styles.practiceShell}>
-      <section className={styles.progressBar}><button className={styles.backButton} onClick={() => setPhase("setup")} aria-label="返回练习设置"><span aria-hidden="true">←</span><small>返回</small></button><div><span>Level {level}</span><strong>已学 {progress} / {goal} 个词</strong></div><div className={styles.progressTrack}><i style={{ width: `${progress / goal * 100}%` }} /></div></section>
+      <section className={styles.progressBar}><button className={styles.backButton} onClick={() => { resetAttempt(); setPhase("setup"); }} aria-label="返回练习设置"><span aria-hidden="true">←</span><small>返回</small></button><div><span>Level {level}</span><strong>已学 {progress} / {goal} 个词</strong></div><div className={styles.progressTrack}><i style={{ width: `${progress / goal * 100}%` }} /></div></section>
 
       <div className={styles.practiceGrid}>
         <section className={styles.workspace}>
           <div className={styles.stepHead}><span>1</span><div><h2>选一到四个词</h2><p>点词卡选中，最多可以一起练习四个词。<small>已选 {selectedIds.length} / 4</small></p></div></div>
           <div className={styles.wordGrid}>{hand.map((word) => { const meaningRevealed = revealedMeaningId === word.id; return <article key={word.id} className={`${styles.wordCard} ${selectedIds.includes(word.id) ? styles.wordSelected : ""}`}>
-            <button className={styles.wordMain} onClick={(event) => { if (hideImagesUntilClick && event.detail > 1) return; toggleWord(word.id); }} onDoubleClick={() => { if (hideImagesUntilClick) setImagePreviewWord(word); }} aria-pressed={selectedIds.includes(word.id)} aria-label={`${word.word}。${meaningRevealed ? word.chinese : "中文释义已隐藏，长按显示。"}${hideImagesUntilClick ? "双击查看插画。" : ""}`} onPointerDown={(event) => startMeaningHold(event, word.id)} onPointerUp={endMeaningHold} onPointerCancel={endMeaningHold} onPointerLeave={endMeaningHold} onContextMenu={(event) => event.preventDefault()}>{hideImagesUntilClick ? <span className={styles.imageHidden} aria-hidden="true">▧</span> : <SafeImage src={word.image} alt="" />}<b>{word.word}</b><span className={`${styles.wordMeaning} ${meaningRevealed ? styles.meaningRevealed : styles.meaningHidden}`}>{meaningRevealed ? word.chinese : "长按显示中文释义"}</span></button>
+            <button className={styles.wordMain} disabled={advancing} onClick={(event) => { if (hideImagesUntilClick && event.detail > 1) return; toggleWord(word.id); }} onDoubleClick={() => { if (hideImagesUntilClick) setImagePreviewWord(word); }} aria-pressed={selectedIds.includes(word.id)} aria-label={`${word.word}。${meaningRevealed ? word.chinese : "中文释义已隐藏，长按显示。"}${hideImagesUntilClick ? "双击查看插画。" : ""}`} onPointerDown={(event) => startMeaningHold(event, word.id)} onPointerUp={endMeaningHold} onPointerCancel={endMeaningHold} onPointerLeave={endMeaningHold} onContextMenu={(event) => event.preventDefault()}>{hideImagesUntilClick ? <span className={styles.imageHidden} aria-hidden="true">▧</span> : <SafeImage src={word.image} alt="" />}<b>{word.word}</b><span className={`${styles.wordMeaning} ${meaningRevealed ? styles.meaningRevealed : styles.meaningHidden}`}>{meaningRevealed ? word.chinese : "长按显示中文释义"}</span></button>
             {typeof window !== "undefined" && "speechSynthesis" in window && <button className={styles.speakButton} aria-label={`播放 ${word.word} 的发音`} onClick={() => speak(word.word)}>🔊</button>}
             <div className={styles.verbHints}><small>常用动词</small><p>{word.verbs.join(" · ")}</p></div>
           </article>; })}</div>
@@ -283,49 +336,49 @@ export default function ChineseLearningPage() {
           {mode === "independent" ? <details className={styles.optionalHelp} open={scaffoldOpen} onToggle={(event) => setScaffoldOpen(event.currentTarget.open)}>
             <summary><span>可选帮助</span><strong>需要英文提示？</strong><small>展开后写中文想法，获取句型、动词和时态建议</small></summary>
             <div className={styles.optionalHelpBody}>
-              <textarea value={chineseSentence} onChange={(event) => { setChineseSentence(event.target.value); setScaffold(null); setFeedback(null); }} placeholder="例如：我昨天在图书馆看了一本书。" maxLength={180} />
-              <button className={styles.supportButton} disabled={!selectedIds.length || !chineseSentence.trim() || loadingScaffold} onClick={getScaffold}>{loadingScaffold ? "正在搭桥…" : "帮我准备英文提示"}</button>
+              <textarea aria-label="中文想法" disabled={advancing} value={chineseSentence} onChange={(event) => updateChineseSentence(event.target.value)} placeholder="例如：我昨天在图书馆看了一本书。" maxLength={180} />
+              <button className={styles.supportButton} disabled={!selectedIds.length || !chineseSentence.trim() || loadingScaffold || advancing} onClick={getScaffold}>{loadingScaffold ? "正在搭桥…" : "帮我准备英文提示"}</button>
             </div>
           </details> : <div className={styles.bridgeStep}>
             <div className={styles.stepHead}><span>2</span><div><h2>先用中文想清楚</h2><p>句子里要包含你选中的词。</p></div></div>
-            <textarea value={chineseSentence} onChange={(event) => { setChineseSentence(event.target.value); setScaffold(null); setFeedback(null); }} placeholder="例如：我昨天在图书馆看了一本书。" maxLength={180} />
-            <button className={styles.supportButton} disabled={!selectedIds.length || !chineseSentence.trim() || loadingScaffold} onClick={getScaffold}>{loadingScaffold ? "正在搭桥…" : "帮我准备英文提示"}</button>
+            <textarea aria-label="中文想法" disabled={advancing} value={chineseSentence} onChange={(event) => updateChineseSentence(event.target.value)} placeholder="例如：我昨天在图书馆看了一本书。" maxLength={180} />
+            <button className={styles.supportButton} disabled={!selectedIds.length || !chineseSentence.trim() || loadingScaffold || advancing} onClick={getScaffold}>{loadingScaffold ? "正在搭桥…" : "帮我准备英文提示"}</button>
           </div>}
 
           {scaffold && (mode === "beginner" || scaffoldOpen) && <div className={styles.bridgeStep}>
             <div className={styles.stepHead}><span>3</span><div><h2>过桥，完成英文句子</h2><p>{scaffold.source === "ai" ? "AI 根据你的中文想法找出了动词和重要词。" : "先使用词库里的基础提示继续练习。"}</p></div></div>
-            <div className={styles.scaffoldStrip}><div><small>可以用的动词</small><p>{scaffold.verbs.map((verb) => <button key={verb} onClick={() => setEnglishSentence((current) => `${current}${current ? " " : ""}${verb}`)}>{verb}</button>)}</p></div><div><small>本句推荐</small><strong>{scaffold.recommendedVerbForm}</strong></div><div><small>时态提示</small><span>{scaffold.tenseHint}</span></div></div>
+            <div className={styles.scaffoldStrip}><div><small>可以用的动词</small><p>{scaffold.verbs.map((verb) => <button key={verb} disabled={mode === "beginner" || advancing} onClick={() => updateEnglishSentence(`${englishSentence}${englishSentence ? " " : ""}${verb}`)}>{verb}</button>)}</p></div><div><small>本句推荐</small><strong>{scaffold.recommendedVerbForm}</strong></div><div><small>时态提示</small><span>{scaffold.tenseHint}</span></div></div>
             {scaffold.importantWords.length > 0 && <div className={styles.importantWords}><div><small>重要词</small><span>把中文里的细节变成英文表达，可选用，不必全部使用。</span></div><p>{scaffold.importantWords.map((hint) => <span key={`${hint.word}-${hint.chinese}`}><b>{hint.word}</b>{hint.chinese && <em>{hint.chinese}</em>}</span>)}</p></div>}
-            <div className={styles.structureHint}><span>句型结构</span><code>{structure?.pattern}</code><button onClick={() => setReferenceOpen(true)}>打开参考卡</button></div>
+            <div className={styles.structureHint}><span>句型结构</span><code>{scaffold.sentencePattern || structure?.pattern}</code><button onClick={() => setReferenceOpen(true)}>打开参考卡</button></div>
 
             {mode === "beginner" ? <div className={styles.chunkBuilder}>
-              <label>把词块排成一句话</label>
-              <div className={styles.answerLine} onDragOver={(event) => event.preventDefault()} onDrop={(event) => dropChunk(event, "answer")}>
-                {arrangedChunks.length ? arrangedChunks.map((chunk, index) => <button key={chunk.id} draggable onDragStart={(event) => dragStart(event, chunk)} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.stopPropagation(); dropChunk(event, "answer", index); }} onClick={() => moveChunk(chunk, "bank")}>{chunk.text}</button>) : <span>把下面的词块拖到这里，也可以直接点选</span>}
+              <label>把词块排成一句话</label><small>句末标点会自动补齐。</small>
+              <div className={styles.answerLine} role="group" aria-label="已排列的词块" onDragOver={(event) => event.preventDefault()} onDrop={(event) => dropChunk(event, "answer")}>
+                {arrangedChunks.length ? arrangedChunks.map((chunk, index) => <button key={chunk.id} disabled={advancing} draggable={!advancing} onDragStart={(event) => dragStart(event, chunk)} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.stopPropagation(); dropChunk(event, "answer", index); }} onClick={() => moveChunk(chunk, "bank")}>{chunk.text}</button>) : <span>把下面的词块拖到这里，也可以直接点选</span>}
               </div>
-              <div className={styles.chunkBank} onDragOver={(event) => event.preventDefault()} onDrop={(event) => dropChunk(event, "bank")}>{chunkBank.map((chunk) => <button key={chunk.id} draggable onDragStart={(event) => dragStart(event, chunk)} onClick={() => moveChunk(chunk, "answer")}>{chunk.text}</button>)}</div>
+              <div className={styles.chunkBank} role="group" aria-label="可用词块" onDragOver={(event) => event.preventDefault()} onDrop={(event) => dropChunk(event, "bank")}>{chunkBank.map((chunk) => <button key={chunk.id} disabled={advancing} draggable={!advancing} onDragStart={(event) => dragStart(event, chunk)} onClick={() => moveChunk(chunk, "answer")}>{chunk.text}</button>)}</div>
             </div> : null}
             {mode === "beginner" && <div className={styles.submitRow}><button disabled={checking || !assembledSentence.trim()} onClick={submitSentence}>{checking ? "正在检查…" : "检查我的句子"}</button><span>{selectedWords.map((word) => word.word).join(" + ")}</span></div>}
-            {mode === "beginner" && feedback && <div className={`${styles.feedback} ${feedback.valid ? styles.good : styles.bad}`} role="status"><strong>{feedback.valid ? "做到了！词格亮起来了…" : "再改一点点"}</strong><p>{feedback.reason}</p>{feedback.correctedSentence && !feedback.valid && <code>{feedback.correctedSentence}</code>}{feedback.relationshipSummary && <small>{feedback.relationshipSummary}</small>}</div>}
+            {mode === "beginner" && feedback && <div className={`${styles.feedback} ${feedback.valid ? styles.good : styles.bad}`} role="status"><strong>{feedback.valid ? "做到了！词格亮起来了…" : feedback.needsScaffoldRefresh ? "请重新准备词块" : "再改一点点"}</strong><p>{feedback.reason}</p>{feedback.correctedSentence && !feedback.valid && <code>{feedback.correctedSentence}</code>}{feedback.relationshipSummary && <small>{feedback.relationshipSummary}</small>}{feedback.needsScaffoldRefresh && <button className={styles.supportButton} disabled={loadingScaffold} onClick={getScaffold}>重新准备英文提示</button>}</div>}
           </div>}
           {mode === "independent" && <div className={styles.bridgeStep}>
             <div className={styles.stepHead}><span>3</span><div><h2>直接写英文句子</h2><p>不需要中文提示，也可以直接开始造句。</p></div></div>
-            <div className={styles.independentInput}><label htmlFor="english-sentence">写下完整英文句子</label><textarea id="english-sentence" value={englishSentence} onChange={(event) => { setEnglishSentence(event.target.value); setFeedback(null); }} placeholder="例如：I read a book in the library yesterday." /></div>
+            <div className={styles.independentInput}><label htmlFor="english-sentence">写下完整英文句子</label><textarea id="english-sentence" disabled={advancing} value={englishSentence} onChange={(event) => updateEnglishSentence(event.target.value)} placeholder="例如：I read a book in the library yesterday." /></div>
             <div className={styles.submitRow}><button disabled={checking || !englishSentence.trim()} onClick={submitSentence}>{checking ? "正在检查…" : "检查我的句子"}</button><span>{selectedWords.map((word) => word.word).join(" + ")}</span></div>
-            {feedback && <div className={`${styles.feedback} ${feedback.valid ? styles.good : styles.bad}`} role="status"><strong>{feedback.valid ? "做到了！词格亮起来了…" : "再改一点点"}</strong><p>{feedback.reason}</p>{feedback.correctedSentence && !feedback.valid && <code>{feedback.correctedSentence}</code>}{feedback.relationshipSummary && <small>{feedback.relationshipSummary}</small>}</div>}
+            {feedback && <div className={`${styles.feedback} ${feedback.valid ? styles.good : styles.bad}`} role="status"><strong>{feedback.valid ? "做到了！词格亮起来了…" : feedback.needsScaffoldRefresh ? "请重新准备词块" : "再改一点点"}</strong><p>{feedback.reason}</p>{feedback.correctedSentence && !feedback.valid && <code>{feedback.correctedSentence}</code>}{feedback.relationshipSummary && <small>{feedback.relationshipSummary}</small>}{feedback.needsScaffoldRefresh && <button className={styles.supportButton} disabled={loadingScaffold} onClick={getScaffold}>重新准备英文提示</button>}</div>}
           </div>}
         </section>
 
         <aside className={`${styles.referenceSheet} ${referenceOpen ? styles.referenceOpen : ""}`} aria-label="组句参考卡">
           <div className={styles.referenceHeader}><div><span>参考卡</span><h2>组句参考卡</h2></div><button onClick={() => setReferenceOpen(false)} aria-label="关闭参考卡">×</button></div>
-          <section><h3>句型结构</h3><p>点一下可以放进输入框。</p><div className={styles.structureList}>{sentenceStructures.map((item) => <button key={item.id} onClick={() => useStructure(item.pattern)}><code>{item.pattern}</code><small>{item.note}</small></button>)}</div></section>
+          <section><h3>句型结构</h3><p>{mode === "beginner" ? "这些是通用例句，请按本题词块组句。" : "点一下可以放进输入框。"}</p><div className={styles.structureList}>{sentenceStructures.map((item) => <button key={item.id} disabled={advancing} onClick={() => useStructure(item.pattern)}><code>{item.pattern}</code><small>{item.note}</small></button>)}</div></section>
           <section><h3>时态提示</h3>{tenseHelp.map((item) => <div className={styles.tenseRow} key={item.title}><b>{item.title}</b><span>{item.cue}</span><small>{item.example}</small></div>)}</section>
           <section><h3>连接词</h3><div className={styles.joiningList}>{joiningWords.map((item) => <span key={item.word}><b>{item.word}</b>{item.chinese}</span>)}</div></section>
         </aside>
       </div>
 
       <button className={styles.referenceFab} onClick={() => setReferenceOpen(true)}>打开参考卡</button>
-      <BingoBoard progress={bingoProgress} words={bingoWords} language="zh" />
+      <BingoBoard progress={bingoProgress} words={bingoWords} language="zh" selectedWordIds={selectedIds} checking={checking} />
     </div>}
 
     {phase === "summary" && <div className={styles.summaryShell}>

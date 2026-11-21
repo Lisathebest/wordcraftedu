@@ -13,7 +13,7 @@ const irregularPast: Record<string, string> = {
 
 export function detectChineseTense(sentence: string): ScaffoldTense {
   if (/(昨天|上周|上个|以前|刚才|去年)/.test(sentence)) return "past";
-  if (/(现在|正在|此刻|这会儿)/.test(sentence)) return "progressive";
+  if (/(现在|正在|此刻|这会儿|穿着|在(?:做饭|看|读|写|吃|喝|玩|做|洗|用|打|听|画))/.test(sentence)) return "progressive";
   return "present";
 }
 
@@ -84,15 +84,53 @@ function shuffleStable(items: string[]) {
   return [...items.slice(1), items[0]].reverse();
 }
 
+/** The bank owns punctuation, so a learner is never penalized for not typing it. */
+export function assembleScaffoldChunks(chunks: string[]) {
+  const sentence = chunks.join(" ").replace(/\s+/g, " ").replace(/\s+([,.!?;:])/g, "$1").trim();
+  return sentence && !/[.!?]$/.test(sentence) ? `${sentence}.` : sentence;
+}
+
+function phrasePattern(phrase: string) {
+  return new RegExp(`\\b${phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "gi");
+}
+
+export function scaffoldContainsPhrase(sentence: string, phrase: string) {
+  return phrasePattern(phrase).test(sentence);
+}
+
+/** Build both pieces from the same sentence; never deduplicate or truncate words. */
+export function beginnerScaffold(sentence: string, targetWords: string[], verbForms: string[]) {
+  const referenceSentence = assembleScaffoldChunks([sentence]);
+  let sentencePattern = referenceSentence;
+  for (const phrase of [...targetWords, ...verbForms].filter(Boolean).sort((a, b) => b.length - a.length)) {
+    sentencePattern = sentencePattern.replace(phrasePattern(phrase), "___");
+  }
+  return { referenceSentence, sentencePattern, chunks: shuffleStable(referenceSentence.split(" ")) };
+}
+
+const actionCues: Array<{ cue: RegExp; verb: string }> = [
+  { cue: /做饭|烹饪|煮/, verb: "cook" },
+  { cue: /穿|戴/, verb: "wear" },
+  { cue: /读|看书|阅读/, verb: "read" },
+  { cue: /清洁|打扫|擦/, verb: "clean" },
+  { cue: /洗/, verb: "wash" },
+  { cue: /使用|用/, verb: "use" },
+];
+
 export function buildFallbackScaffold(chineseSentence: string, targetWordIds: string[], mode: ChinesePracticeMode): ScaffoldResponse {
   const targets = targetWordIds.map((id) => chineseVocabularyById[id]).filter(Boolean).slice(0, 4);
-  const verbs = [...new Set(targets.flatMap((word) => word.verbs))].slice(0, 3);
+  const actions = targets.map((target) => ({
+    target,
+    verb: actionCues.filter(({ cue }) => cue.test(chineseSentence))
+      .flatMap(({ verb }) => target.verbs.filter((candidate) => splitVerb(candidate).head === verb))[0] || target.verbs[0],
+  }));
+  let verbs = [...new Set([...actions.map(({ verb }) => verb), ...targets.flatMap((word) => word.verbs)])].slice(0, 3);
   const baseVerb = verbs[0] || "use";
   const tense = detectChineseTense(chineseSentence);
-  const recommendedVerbForm = verbForTense(baseVerb, tense);
-  const structureId = tense === "past" ? "past" : tense === "progressive" ? "progressive" : "present";
-  const nouns = targets.map((target) => `the ${target.word}`);
-  const object = nouns.join(" and ") || "the word";
+  let recommendedVerbForm = verbForTense(baseVerb, tense);
+  let structureId = tense === "past" ? "past" : tense === "progressive" ? "progressive" : "present";
+  const clauses = actions.map(({ target, verb }) => `${verbForTense(verb, tense)} the ${target.word}`);
+  const action = clauses.join(" and ") || `${recommendedVerbForm} the word`;
   const hasHeadRelation = /头上|头顶|脑袋上/.test(chineseSentence)
     && targets.some((target) => target.word === "flower")
     && targets.some((target) => target.word === "duck");
@@ -102,19 +140,27 @@ export function buildFallbackScaffold(chineseSentence: string, targetWordIds: st
   const doorVerb = targets.flatMap((target) => target.verbs).find((verb) => verb === "open") || "open";
   const seeVerb = targets.flatMap((target) => target.verbs).find((verb) => verb === "see") || "see";
   const flowerPhrase = `the ${hasPretty ? "pretty " : ""}flower`;
-  const visualSentence = hasHeadRelation
+  const visualTargets = new Set(["flower", "duck", ...(hasAfterDoor ? ["door"] : [])]);
+  const visualSentence = hasHeadRelation && targets.every(({ word }) => visualTargets.has(word))
     ? `${hasAfterDoor ? `After I ${doorVerb} the door, ` : ""}I ${seeVerb} ${flowerPhrase} on the duck's head.`
     : null;
+  if (visualSentence) {
+    verbs = hasAfterDoor ? [doorVerb, seeVerb] : [seeVerb];
+    recommendedVerbForm = hasAfterDoor ? doorVerb : seeVerb;
+    structureId = "present";
+  }
   const sentence = visualSentence || (tense === "past"
-    ? `I ${recommendedVerbForm} ${object} yesterday.`
+    ? `I ${action} yesterday.`
     : tense === "progressive"
-      ? `I am ${recommendedVerbForm} ${object} now.`
-      : `I ${recommendedVerbForm} ${object} every day.`);
-  const tenseHint = tense === "past"
+      ? `I am ${action} now.`
+      : `I ${action} every day.`);
+  const tenseHint = structureId === "past"
     ? "你写到了过去的时间，建议使用一般过去时。"
-    : tense === "progressive"
-      ? "你写到了“现在”或“正在”，建议使用现在进行时。"
+    : structureId === "progressive"
+      ? "你描述的是正在进行的动作，可以用 am/is/are 加动词的 ing 形式。"
       : "没有明显的过去或正在提示，先用一般现在时最清楚。";
+  const importantWords = importantWordsFor(chineseSentence, tense);
+  if (scaffoldContainsPhrase(sentence, "in")) importantWords.push({ word: "in", chinese: "在……里" });
 
   return {
     verbs,
@@ -122,8 +168,8 @@ export function buildFallbackScaffold(chineseSentence: string, targetWordIds: st
     tenseHint,
     structureId,
     conjunctions: conjunctionsFor(chineseSentence),
-    importantWords: importantWordsFor(chineseSentence, tense),
-    ...(mode === "beginner" ? { chunks: shuffleStable(sentence.split(" ")) } : {}),
+    importantWords: mode === "beginner" ? importantWords.filter(({ word }) => scaffoldContainsPhrase(sentence, word)) : importantWords,
+    ...(mode === "beginner" ? beginnerScaffold(sentence, targets.map(({ word }) => word), [recommendedVerbForm]) : {}),
     source: "fallback",
   };
 }

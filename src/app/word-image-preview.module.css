@@ -75,8 +75,8 @@
 
 .zoomHint {
   margin: -14px 0 8px;
-  color: #77877f;
-  font-size: 10px;
+  color: #53665e;
+  font-size: 13px;
   line-height: 1.35;
 }
 
@@ -89,7 +89,7 @@
 .dialog p {
   margin: 0;
   color: #687970;
-  font-size: 15px;
+  font-size: 17px;
   font-weight: 700;
 }
 

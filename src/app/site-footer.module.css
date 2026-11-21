@@ -37,14 +37,14 @@
 }
 
 .wordmark strong {
-  font-size: 10px;
+  font-size: 13px;
   letter-spacing: .1em;
 }
 
 .wordmark small {
   margin-top: 3px;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 13px;
 }
 
 .links {
@@ -56,7 +56,7 @@
 
 .links a {
   color: #355848;
-  font-size: 12px;
+  font-size: 15px;
   font-weight: 700;
   text-decoration-color: #a9c9b4;
   text-underline-offset: 4px;

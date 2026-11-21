@@ -41,7 +41,7 @@ export function createBingoProgress(wordIds: string[]): BingoProgress {
   return { size, cards: drawCards(pool, size), bingos: 0, boardsCompleted: 0 };
 }
 
-function bingoLines(size: number) {
+export function bingoLines(size: number) {
   if (size < 1) return [];
   const lines: number[][] = [];
   for (let row = 0; row < size; row++) lines.push(Array.from({ length: size }, (_, column) => row * size + column));

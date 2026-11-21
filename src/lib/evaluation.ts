@@ -11,6 +11,41 @@ export function containsWord(sentence: string, target: string) {
   return new RegExp(`\\b${escaped}(?:s|es|ed|ing)?\\b`, "i").test(normalized);
 }
 
+/** Punctuation is supplied by the app when learners arrange fixed word blocks. */
+export function formatWordBlockSentence(sentence: string) {
+  const formatted = sentence.trim().replace(/\s+([,.!?;:])/g, "$1").replace(/^[a-z]/, (letter) => letter.toUpperCase());
+  return formatted && !/[.!?]$/.test(formatted) ? `${formatted}.` : formatted;
+}
+
+/** Check a correction against actual block instances, keeping phrase blocks intact. */
+export function canBuildFromWordBlocks(sentence: string, wordBlocks: string[]) {
+  const words = normalizeSentence(sentence).split(" ").filter(Boolean);
+  if (!words.length) return false;
+  const counts = new Map<string, number>();
+  for (const block of wordBlocks) {
+    const normalized = normalizeSentence(block);
+    if (normalized) counts.set(normalized, (counts.get(normalized) || 0) + 1);
+  }
+  const blocks = [...counts].map(([text, count]) => ({ words: text.split(" "), count }));
+  const visited = new Set<string>();
+  const canBuild = (position: number): boolean => {
+    if (position === words.length) return true;
+    const key = `${position}|${blocks.map((block) => block.count).join(",")}`;
+    // Bound work for ambiguous, user-supplied phrase banks.
+    if (visited.has(key) || visited.size >= 10000) return false;
+    visited.add(key);
+    for (const block of blocks) {
+      if (!block.count || !block.words.every((word, index) => word === words[position + index])) continue;
+      block.count -= 1;
+      const matched = canBuild(position + block.words.length);
+      block.count += 1;
+      if (matched) return true;
+    }
+    return false;
+  };
+  return canBuild(0);
+}
+
 export function evaluateRules(request: EvaluationRequest): EvaluationResult | null {
   const sentence = normalizeSentence(request.sentence);
   if (!sentence) return invalid("Write or say a complete sentence.");

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { evaluateRules, normalizeSentence, rulesFallback } from "@/lib/evaluation";
+import { canBuildFromWordBlocks, evaluateRules, formatWordBlockSentence, normalizeSentence, rulesFallback } from "@/lib/evaluation";
 import type { EvaluationRequest, EvaluationResult } from "@/types/game";
 
 export const runtime = "nodejs";
@@ -22,18 +22,23 @@ type EvaluatorProvider = {
   model: string;
   supportsJsonMode: boolean;
 };
-type ProviderFailure = Error & { receivedAnswer: boolean };
+type ProviderFailure = Error & { receivedAnswer: boolean; inconsistentWordBlocks?: boolean };
 
 const COMPLETION_TOKEN_BUDGETS = [800, 1600] as const;
 
 function asRequest(input: unknown): EvaluationRequest {
-  const value = input as Partial<EvaluationRequest>;
+  const value = input && typeof input === "object" ? input as Partial<EvaluationRequest> : {};
+  const wordBlocks = Array.isArray(value.wordBlocks)
+    ? value.wordBlocks.filter((block): block is string => typeof block === "string" && Boolean(block.trim())).slice(0, 64).map((block) => block.trim().slice(0, 160))
+    : [];
+  const sentence = typeof value.sentence === "string" ? value.sentence : "";
   return {
-    sentence: typeof value.sentence === "string" ? value.sentence : "",
+    sentence: wordBlocks.length ? formatWordBlockSentence(sentence) : sentence,
     inputMethod: value.inputMethod === "voice" ? "voice" : "text",
     targetWords: Array.isArray(value.targetWords) ? value.targetWords.filter((word): word is string => typeof word === "string") : [],
     gradeBand: value.gradeBand === "4" ? "4" : value.gradeBand === "7-9" ? "7-9" : "5-6",
     feedbackLanguage: value.feedbackLanguage === "zh-CN" ? "zh-CN" : "en",
+    ...(wordBlocks.length ? { wordBlocks } : {}),
   };
 }
 
@@ -144,9 +149,10 @@ function configuredProviders(input: EvaluationRequest): EvaluatorProvider[] {
   return providers.filter((provider): provider is EvaluatorProvider => provider !== null);
 }
 
-function providerFailure(message: string, receivedAnswer: boolean): ProviderFailure {
+function providerFailure(message: string, receivedAnswer: boolean, inconsistentWordBlocks = false): ProviderFailure {
   const error = new Error(message) as ProviderFailure;
   error.receivedAnswer = receivedAnswer;
+  error.inconsistentWordBlocks = inconsistentWordBlocks;
   return error;
 }
 
@@ -156,6 +162,7 @@ function errorHadAnswer(error: unknown) {
 
 async function evaluateWithProvider(input: EvaluationRequest, provider: EvaluatorProvider): Promise<ProviderEvaluation> {
   let receivedAnswer = false;
+  let wordBlockIssue = "";
   for (const [attempt, maxTokens] of COMPLETION_TOKEN_BUDGETS.entries()) {
     let response: Response;
     try {
@@ -173,31 +180,46 @@ async function evaluateWithProvider(input: EvaluationRequest, provider: Evaluato
           ...(provider.supportsJsonMode ? { response_format: { type: "json_object" } } : {}),
           messages: [
             { role: "system", content: `You check an English vocabulary-game sentence for grades 4-9. Return only one compact JSON object with exactly these fields: valid (boolean), confidence (number from 0 to 1), reason (one short supportive sentence), correctedSentence (string), and relationshipSummary (one short sentence explaining how the target words relate). valid must be true only when the sentence is complete, every target word makes sense, and the English has no word-form, subject-verb agreement, tense, article, preposition, pronoun, modal-verb, singular/plural, spelling, or sentence-structure error. Ignore only capitalization and missing final punctuation. For an invalid sentence, set valid to false, identify the most useful change in plain language, and provide a minimally corrected sentence. For a valid sentence, correctedSentence must exactly equal the submitted sentence. Write directly to a primary-school learner in friendly, everyday English. Keep reason and relationshipSummary under 15 words each. Never use technical language; avoid terms such as semantic, syntax, or morphology. ${input.feedbackLanguage === "zh-CN" ? "Write reason and relationshipSummary in concise Simplified Chinese, while correctedSentence stays in English." : "Write reason and relationshipSummary in English."} Do not include markdown, commentary, or reasoning outside the JSON object.` },
+            ...(input.wordBlocks ? [{ role: "system", content: `This learner can only arrange the supplied wordBlocks. Every array entry is one available block; duplicates are separate instances, and words inside a phrase block cannot be split or changed. Unused blocks are allowed. Judge the submitted English sentence, not a hidden reference answer. Still reject wrong word order, missing target words, and grammar or meaning errors. Capitalization and final punctuation are supplied by the app and must never cause rejection. Any minimally corrected sentence must be buildable from these block instances; do not require extra words or extra copies of a block. If no correction is possible with the supplied blocks, explain that the word hints need to be regenerated, rather than blaming the learner. ${wordBlockIssue ? `Your previous response was inconsistent: ${wordBlockIssue} Check again and return a consistent JSON verdict.` : ""}` }] : []),
             { role: "user", content: JSON.stringify({ ...input, task: "Check the English sentence strictly and verify every target word is used meaningfully." }) },
           ],
         }),
       });
     } catch (error) {
-      throw providerFailure(error instanceof Error ? error.message : "AI evaluator request failed", receivedAnswer);
+      throw providerFailure(error instanceof Error ? error.message : "AI evaluator request failed", receivedAnswer, Boolean(wordBlockIssue));
     }
 
-    if (!response.ok) throw providerFailure(`AI evaluator returned ${response.status}`, receivedAnswer);
+    if (!response.ok) throw providerFailure(`AI evaluator returned ${response.status}`, receivedAnswer, Boolean(wordBlockIssue));
 
     let payload: ChatPayload;
     try {
       payload = await response.json() as ChatPayload;
     } catch {
-      throw providerFailure("AI evaluator returned invalid JSON", receivedAnswer);
+      throw providerFailure("AI evaluator returned invalid JSON", receivedAnswer, Boolean(wordBlockIssue));
     }
     const answers = extractAnswers(payload);
     if (answers.length) receivedAnswer = true;
 
     if (wasTruncated(payload) && attempt < COMPLETION_TOKEN_BUDGETS.length - 1) continue;
-    if (!answers.length && attempt >= COMPLETION_TOKEN_BUDGETS.length - 1) throw providerFailure("AI evaluator returned no content", receivedAnswer);
-    if (wasTruncated(payload) && attempt >= COMPLETION_TOKEN_BUDGETS.length - 1) throw providerFailure("AI evaluator response was truncated", receivedAnswer);
+    if (!answers.length && attempt >= COMPLETION_TOKEN_BUDGETS.length - 1) throw providerFailure("AI evaluator returned no content", receivedAnswer, Boolean(wordBlockIssue));
+    if (wasTruncated(payload) && attempt >= COMPLETION_TOKEN_BUDGETS.length - 1) throw providerFailure("AI evaluator response was truncated", receivedAnswer, Boolean(wordBlockIssue));
     const parsed = parseAnyAnswer(answers);
-    if (parsed) return parsed;
-    if (attempt >= COMPLETION_TOKEN_BUDGETS.length - 1) throw providerFailure("AI evaluator returned unreadable or incomplete JSON", receivedAnswer);
+    if (parsed) {
+      if (input.wordBlocks) {
+        const correction = parsed.correctedSentence.trim();
+        if (!parsed.valid && (!correction || normalizeSentence(correction) === normalizeSentence(input.sentence))) {
+          wordBlockIssue = "The invalid verdict has no meaningful correction. Ignore capitalization and final punctuation; if there is an actual grammar or meaning error, provide a corrected arrangement.";
+        } else if (correction && !canBuildFromWordBlocks(correction, input.wordBlocks)) {
+          wordBlockIssue = "The proposed correction cannot be assembled from the supplied wordBlocks. Preserve phrase blocks and use each available instance at most once.";
+        } else {
+          return parsed;
+        }
+        if (attempt < COMPLETION_TOKEN_BUDGETS.length - 1) continue;
+        throw providerFailure("AI correction conflicts with available word blocks", receivedAnswer, true);
+      }
+      return parsed;
+    }
+    if (attempt >= COMPLETION_TOKEN_BUDGETS.length - 1) throw providerFailure("AI evaluator returned unreadable or incomplete JSON", receivedAnswer, Boolean(wordBlockIssue));
   }
   throw providerFailure("AI evaluator returned no result", receivedAnswer);
 }
@@ -233,6 +255,7 @@ export async function POST(request: Request) {
 
   const started = Date.now();
   let receivedAnswer = false;
+  let inconsistentWordBlocks = false;
   for (const provider of providers) {
     try {
       const parsed = await evaluateWithProvider(input, provider);
@@ -240,6 +263,7 @@ export async function POST(request: Request) {
     } catch (error) {
       const providerReceivedAnswer = errorHadAnswer(error);
       receivedAnswer ||= providerReceivedAnswer;
+      inconsistentWordBlocks ||= Boolean(error && typeof error === "object" && (error as ProviderFailure).inconsistentWordBlocks);
       console.error("Semantic evaluator provider failed", {
         provider: provider.name,
         model: provider.model,
@@ -247,6 +271,21 @@ export async function POST(request: Request) {
         error: error instanceof Error ? error.message : "Unknown evaluator error",
       });
     }
+  }
+
+  if (inconsistentWordBlocks) {
+    return NextResponse.json({
+      valid: false,
+      confidence: 1,
+      reason: input.feedbackLanguage === "zh-CN"
+        ? "这组词块与检查提示不一致，请重新准备英文提示后再试。"
+        : "These blocks and the feedback do not match. Please generate new word hints and try again.",
+      correctedSentence: "",
+      relationshipSummary: "",
+      source: "rules",
+      provisional: false,
+      needsScaffoldRefresh: true,
+    } satisfies EvaluationResult);
   }
 
   const reason = receivedAnswer

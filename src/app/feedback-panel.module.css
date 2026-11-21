@@ -29,7 +29,7 @@
 .heading > span {
   display: block;
   color: #2e8066;
-  font-size: 9px;
+  font-size: 12px;
   font-weight: 900;
   letter-spacing: .12em;
   text-transform: uppercase;
@@ -46,8 +46,8 @@
 .heading small {
   display: block;
   margin-top: 4px;
-  color: #71827a;
-  font-size: 11px;
+  color: #53665e;
+  font-size: 14px;
   line-height: 1.4;
 }
 
@@ -78,7 +78,7 @@
 
 .toggle::before {
   content: "＋";
-  font-size: 17px;
+  font-size: 19px;
   font-weight: 800;
 }
 
@@ -96,7 +96,7 @@
   .panel { margin-top: 28px; border-radius: 18px; }
   .summary { gap: 10px; padding: 14px 12px; }
   .heading strong { font-size: 18px; }
-  .heading small { font-size: 10px; }
+  .heading small { font-size: 13px; }
   .mark { width: 34px; height: 34px; font-size: 18px; }
   .toggle { width: 24px; height: 24px; }
   .content { padding: 10px; }

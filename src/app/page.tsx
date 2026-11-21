@@ -10,7 +10,7 @@ import { createClassroomLink, hydrateSharedWords, readClassroomLink, type Classr
 import { ILLUSTRATION_STYLE_VERSION, isGeneratedIllustration, PENDING_WORD_IMAGE } from "@/lib/illustration";
 import { clearMatch, loadClassFolders, loadCustomWords, loadHideImagesUntilClick, loadMatch, loadSettings, saveClassFolders, saveCustomWords, saveHideImagesUntilClick, saveHistory, saveMatch, saveSettings } from "@/lib/storage";
 import type { EvaluationResult, InputMethod, LanguageCheckMode, Level, MatchMode, MatchState, VocabularyWord } from "@/types/game";
-import { BingoBoard } from "@/app/bingo-board";
+import { MatchBingoBoard } from "@/app/match-bingo-board";
 import { FeedbackPanel } from "@/app/feedback-panel";
 import { WordImagePreview } from "@/app/word-image-preview";
 
@@ -165,6 +165,7 @@ export default function Home() {
   const folderFileInputRef = useRef<HTMLInputElement | null>(null);
   const [storageReady, setStorageReady] = useState(false);
   const [match, setMatch] = useState<MatchState | null>(null);
+  const [playerSelectionRevision, setPlayerSelectionRevision] = useState(0);
   const [selected, setSelected] = useState<string[]>([]);
   const [sentence, setSentence] = useState("");
   const [inputMethod, setInputMethod] = useState<InputMethod>("text");
@@ -784,7 +785,7 @@ export default function Home() {
 
   return <><main className="app-shell"><Header /><div className="content">
     <div className="game-top"><div className="game-title"><div className="eyebrow">{match.mode === "student" ? "Student table" : match.mode === "solo" ? "Individual practice" : "Team rotation"}</div><h2>{activePlayer.name}'s turn</h2></div><div className={`timer ${match.remainingSeconds < 90 ? "warning" : ""}`}><span className="timer-dot" />{formatTime(match.remainingSeconds)}</div><button className="btn btn-ghost" onClick={finishMatch}>End round</button></div>
-    {match.mode === "local" && <div className="player-tabs">{match.players.map((player, index) => <button key={player.id} className={`player-tab ${index === match.activeSeat ? "active" : ""}`} onClick={() => { stopVoice(); setVoiceStatus(null); setSelected([]); setSentence(""); setFeedback(null); setFeedbackSubmissionId(null); setPendingReview(null); setSentenceCheckMode("auto"); setMatch({ ...match, activeSeat: index }); }}>{player.name} · {player.bingo.bingos} Bingo</button>)}</div>}
+    {match.mode === "local" && <div className="player-tabs">{match.players.map((player, index) => <button key={player.id} className={`player-tab ${index === match.activeSeat ? "active" : ""}`} onClick={() => { stopVoice(); setVoiceStatus(null); setSelected([]); setSentence(""); setFeedback(null); setFeedbackSubmissionId(null); setPendingReview(null); setSentenceCheckMode("auto"); setPlayerSelectionRevision((revision) => revision + 1); setMatch({ ...match, activeSeat: index }); }}>{player.name} · {player.bingo.bingos} Bingo</button>)}</div>}
     <div className="game-grid"><section className="panel workspace"><div className="workspace-head"><div><div className="eyebrow">Your word shelf</div><h3>Choose your words</h3><div className="subtle">Choose words and use them in a complete English sentence to light the matching squares. Press and hold to reveal a meaning; double-click to view a hidden picture.</div><div className="bingo-speed-tip"><span aria-hidden="true">⚡</span><p>Want to get Bingo faster? Use as many selected words as you can in one correct sentence to clear more words from your shelf and light multiple squares at once.</p></div></div><span className="pill">{selected.length}/{selectionLimit} selected</span></div>
       {!activePlayer.hand.length && <div className="hand-empty">No words left on your shelf. Your Bingo board shows the words you used this round.</div>}
       <div className="hand">{activePlayer.hand.map((id) => {
@@ -818,7 +819,7 @@ export default function Home() {
         {isEvaluating && <div className="ai-wait" role="status" aria-live="polite"><span className="ai-wait-spinner" aria-hidden="true"/><div><strong>AI Language Check is reading the whole sentence.</strong><small>This usually takes about 25 seconds. Keep this page open.</small></div></div>}
         {feedback && <div className={`feedback ${feedback.valid ? "" : "bad"}`}><strong>{feedback.valid ? "✨ That works" : "Not quite yet"}</strong><p>{feedback.reason}</p>{!feedback.valid && !pendingReview && currentAttempt && <div className="grammar-mistake-row"><button className="btn btn-ghost" disabled={Boolean(currentAttempt.grammarMistake)} onClick={() => setMatch((current) => current ? recordGrammarMistake(current, currentAttempt.id) : current)}>{currentAttempt.grammarMistake ? "✓ Grammar mistake recorded" : "＋ Record grammar mistake"}</button><span>Type it again above when you are ready.</span></div>}{feedback.relationshipSummary && <p className="subtle">{feedback.relationshipSummary}</p>}{feedback.provisional && <div className="provisional">Could not complete the AI check · count it as practice or edit and retry.</div>}{pendingReview && <div className="action-row"><button className="btn btn-mint" onClick={countPendingPractice}>Count as practice</button><button className="btn btn-ghost" onClick={retryPending}>Edit and retry</button></div>}</div>}
       </div>
-    </section><aside className="side-stack"><BingoBoard progress={activePlayer.bingo} words={[...new Set([...match.players.flatMap((player) => player.hand), ...match.drawPile])].map((id) => vocabularyById[id]).filter((word): word is VocabularyWord => Boolean(word))} /></aside></div>
+    </section><aside className="side-stack"><MatchBingoBoard match={match} selectedWordIds={selected} checking={isEvaluating} playerSelectionRevision={playerSelectionRevision} words={[...new Set([...match.players.flatMap((player) => player.hand), ...match.drawPile])].map((id) => vocabularyById[id]).filter((word): word is VocabularyWord => Boolean(word))} /></aside></div>
   </div><div className="footer-note">Wordcraft Classroom · meaningful vocabulary practice at your learners’ level</div></main>{hideImagesUntilClick && imagePreviewWord && <WordImagePreview item={imagePreviewWord} language="en" onClose={() => setImagePreviewWord(null)} />}</>;
 }
 

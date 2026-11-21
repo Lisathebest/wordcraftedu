@@ -28,6 +28,9 @@ export type ScaffoldResponse = {
   structureId: string;
   conjunctions: string[];
   importantWords: ScaffoldWordHint[];
+  /** Beginner-only source sentence used to derive the word bank and pattern. */
+  referenceSentence?: string;
+  sentencePattern?: string;
   chunks?: string[];
   source?: "ai" | "fallback";
 };

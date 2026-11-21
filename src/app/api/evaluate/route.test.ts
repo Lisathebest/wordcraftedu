@@ -8,11 +8,11 @@ const evaluationRequest = {
   gradeBand: "7-9",
 };
 
-function request() {
+function request(body: unknown = evaluationRequest) {
   return new Request("http://localhost/api/evaluate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(evaluationRequest),
+    body: JSON.stringify(body),
   });
 }
 
@@ -28,6 +28,7 @@ describe("semantic evaluation route", () => {
     vi.stubEnv("AGNES_BASE_URL", "https://example.test/v1");
     vi.stubEnv("AGNES_TEXT_MODEL", "agnes-test");
     vi.stubEnv("DEEPSEEK_API_KEY", "");
+    vi.stubEnv("DEEPSEEK_CHINESE_API_KEY", "");
     vi.stubEnv("OPENAI_API_KEY", "");
   });
 
@@ -172,5 +173,99 @@ describe("semantic evaluation route", () => {
     expect(fetchMock.mock.calls[1][0]).toBe("https://deepseek.example/v1/chat/completions");
     expect(fallbackRequest.response_format).toEqual({ type: "json_object" });
     expect(result).toMatchObject({ valid: true, confidence: 0.88, source: "ai", provisional: false });
+  });
+
+  const blockSentence = "I am wearing shoes and cooking in the kitchen.";
+  const blockRequest = {
+    sentence: blockSentence,
+    inputMethod: "text",
+    targetWords: ["shoes", "kitchen"],
+    gradeBand: "4",
+    feedbackLanguage: "zh-CN",
+    wordBlocks: ["kitchen", "I", "wearing", "and", "the", "am", "shoes", "cooking", "in"],
+  };
+  const blockAnswer = {
+    valid: true,
+    confidence: 0.94,
+    reason: "句子清楚，也用到了两个词。",
+    correctedSentence: blockSentence,
+    relationshipSummary: "穿着鞋子在厨房做饭。",
+  };
+
+  it("supplies punctuation and the complete available bank to the block evaluator", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(providerResponse(JSON.stringify(blockAnswer), "stop"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await (await POST(request({ ...blockRequest, sentence: blockSentence.slice(0, -1).toLowerCase() }))).json();
+    const providerRequest = JSON.parse(fetchMock.mock.calls[0][1].body);
+    const submitted = JSON.parse(providerRequest.messages.at(-1).content);
+
+    expect(submitted.sentence).toBe(blockSentence);
+    expect(submitted.wordBlocks).toEqual(blockRequest.wordBlocks);
+    expect(providerRequest.messages[1].content).toContain("duplicates are separate instances");
+    expect(result).toMatchObject({ valid: true, correctedSentence: blockSentence, provisional: false });
+  });
+
+  it("rechecks a punctuation-only rejection without automatically accepting the first verdict", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(providerResponse(JSON.stringify({ ...blockAnswer, valid: false, reason: "句末需要加句号。" }), "stop"))
+      .mockResolvedValueOnce(providerResponse(JSON.stringify(blockAnswer), "stop"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await (await POST(request(blockRequest))).json();
+    const retry = JSON.parse(fetchMock.mock.calls[1][1].body);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(retry.messages[1].content).toContain("no meaningful correction");
+    expect(result).toMatchObject({ valid: true, source: "ai" });
+  });
+
+  it("does not pass a repeatedly invalid verdict with no meaningful correction", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(providerResponse(JSON.stringify({ ...blockAnswer, valid: false, correctedSentence: "" }), "stop")));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await (await POST(request(blockRequest))).json();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ valid: false, correctedSentence: "", provisional: false, needsScaffoldRefresh: true });
+    expect(result.reason).toContain("重新准备英文提示");
+  });
+
+  it("still rejects a wrong arrangement and gives a correction made from existing blocks", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(providerResponse(JSON.stringify({ ...blockAnswer, valid: false, reason: "把 in 放在 the kitchen 前。" }), "stop"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await (await POST(request({ ...blockRequest, sentence: "I am wearing shoes and cooking the kitchen in." }))).json();
+
+    expect(result).toMatchObject({ valid: false, correctedSentence: blockSentence, source: "ai", provisional: false });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("asks to regenerate incomplete hints rather than demanding a missing block", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(providerResponse(JSON.stringify({ ...blockAnswer, valid: false, reason: "需要加入 in。" }), "stop")));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await (await POST(request({
+      ...blockRequest,
+      sentence: "I am wearing the kitchen shoes and cooking.",
+      wordBlocks: blockRequest.wordBlocks.filter((word) => word !== "in"),
+    }))).json();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ valid: false, correctedSentence: "", provisional: false, needsScaffoldRefresh: true });
+    expect(result.reason).toBe("这组词块与检查提示不一致，请重新准备英文提示后再试。");
+  });
+
+  it("keeps missing-target checks in block mode", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await (await POST(request({ ...blockRequest, sentence: "I am wearing shoes and cooking." }))).json();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ valid: false, source: "rules" });
+    expect(result.reason).toContain("kitchen");
   });
 });

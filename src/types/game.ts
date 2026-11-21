@@ -113,6 +113,8 @@ export interface EvaluationRequest {
   targetWords: string[];
   gradeBand: "4" | "5-6" | "7-9";
   feedbackLanguage?: "en" | "zh-CN";
+  /** All available beginner word blocks, including repeated instances. */
+  wordBlocks?: string[];
 }
 
 export interface EvaluationResult {
@@ -123,6 +125,8 @@ export interface EvaluationResult {
   relationshipSummary: string;
   source: "rules" | "ai" | "rules-fallback";
   provisional: boolean;
+  /** The supplied exercise needs new blocks; this is not a learner mistake. */
+  needsScaffoldRefresh?: boolean;
 }
 
 export interface MatchSummary {

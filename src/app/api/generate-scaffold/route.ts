@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
-import { buildFallbackScaffold, isKnownStructure } from "@/lib/chinese-scaffold";
+import { beginnerScaffold, buildFallbackScaffold, isKnownStructure, scaffoldContainsPhrase, verbForTense } from "@/lib/chinese-scaffold";
 import { chineseVocabularyById } from "@/data/chinese-vocabulary";
+import { containsWord } from "@/lib/evaluation";
 import type { ChinesePracticeMode, ScaffoldResponse, ScaffoldWordHint } from "@/types/chinese-learning";
 
 export const runtime = "nodejs";
@@ -51,25 +52,41 @@ function cleanAiResult(value: Partial<ScaffoldResponse>, fallback: ScaffoldRespo
   const conjunctions = Array.isArray(value.conjunctions) ? value.conjunctions.filter((item): item is string => typeof item === "string").map((item) => item.trim()).filter(Boolean).slice(0, 3) : fallback.conjunctions;
   const importantWords = cleanImportantWords(value.importantWords, fallback.importantWords, targetWords);
   if (!verbs.length) return null;
-  let chunks = mode === "beginner" && Array.isArray(value.chunks)
-    ? value.chunks.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim()).slice(0, 24)
-    : undefined;
-  const chunkText = chunks?.join(" ").toLowerCase();
-  if (mode === "beginner" && (!chunkText || !targetWords.every((word) => chunkText.includes(word.toLowerCase())))) return null;
-  // Important words that describe a relationship in the Chinese idea must be
-  // available as draggable blocks too. If the model only mentions them in the
-  // hint strip, use the coherent fallback sentence for the block bank.
-  if (mode === "beginner" && chunks && fallback.chunks && fallback.importantWords.some(({ word }) => !chunks!.join(" ").toLowerCase().includes(word.toLowerCase()))) {
-    chunks = fallback.chunks;
+  let beginner: ReturnType<typeof beginnerScaffold> | undefined;
+  let recommendedVerbForm = value.recommendedVerbForm.trim().slice(0, 60);
+  let structureId = value.structureId;
+  let tenseHint = value.tenseHint.trim().slice(0, 120);
+  if (mode === "beginner") {
+    // One complete sentence owns the bank, pattern and verb form. Independent
+    // model-generated chunk arrays used to omit prepositions and repeated words.
+    const sentence = typeof value.referenceSentence === "string" ? value.referenceSentence.trim() : "";
+    if (!sentence || sentence.length > 500 || /[^\x20-\x7e\s’]/.test(sentence)
+      || sentence.split(/\s+/).length < 4 || sentence.split(/\s+/).length > 64
+      || !targetWords.every((word) => containsWord(sentence, word))) return null;
+    const verbForms = [...new Set(verbs.flatMap((verb) => [verb, verbForTense(verb, "past"), verbForTense(verb, "progressive")]))];
+    const actualForms = [...verbForms, recommendedVerbForm].filter((form) => form && scaffoldContainsPhrase(sentence, form));
+    actualForms.sort((left, right) => sentence.toLowerCase().indexOf(left.toLowerCase()) - sentence.toLowerCase().indexOf(right.toLowerCase()) || right.length - left.length);
+    if (!actualForms.length) return null;
+    recommendedVerbForm = actualForms[0];
+    const isProgressive = /\b(?:am|is|are)\s+\w+ing\b/i.test(sentence);
+    if (structureId === "progressive" && !isProgressive) return null;
+    if (isProgressive) {
+      structureId = "progressive";
+      tenseHint = "表示正在进行的动作，用 am/is/are 加动词的 ing 形式。";
+    }
+    // Missing hints signal an inconsistent provider response. Fall back as a
+    // whole, rather than combining AI guidance with an unrelated fallback bank.
+    if (importantWords.some(({ word }) => !scaffoldContainsPhrase(sentence, word))) return null;
+    beginner = beginnerScaffold(sentence, targetWords, [recommendedVerbForm]);
   }
   return {
     verbs,
-    recommendedVerbForm: value.recommendedVerbForm.trim().slice(0, 60),
-    tenseHint: value.tenseHint.trim().slice(0, 120),
-    structureId: value.structureId,
+    recommendedVerbForm,
+    tenseHint,
+    structureId,
     conjunctions,
     importantWords,
-    ...(chunks ? { chunks } : {}),
+    ...beginner,
     source: "ai",
   };
 }
@@ -87,7 +104,7 @@ async function askProvider(provider: Provider, chineseSentence: string, targets:
       max_tokens: 700,
       ...(provider.jsonMode ? { response_format: { type: "json_object" } } : {}),
       messages: [
-        { role: "system", content: "你为中国小学四年级学生提供英文组句支架。只返回 JSON：verbs(string[2-3])、recommendedVerbForm(string)、tenseHint(简短中文)、structureId(string)、conjunctions(string[])、importantWords({word:string,chinese:string}[])。importantWords 从学生的中文想法中提取 2-5 个有助于准确表达意思的简单英文词，可以是人物、地点、形容词、时间、副词或关系词，不要重复目标词；如果某个重要词是完成句意所必需的，必须同时放进入门模式的 chunks。不要只把必需词放在 importantWords 提示区。入门模式额外返回 chunks(string[])。structureId 只能是 have, like, this-is, is, can-see, use-to, there-is, present, past, progressive。不要解释语法术语，不要在进阶模式提供完整句子。入门模式的 chunks 必须组成一个自然、简单、包含全部目标词和必要关系词的英文句子。例如中文表达“花在鸭子头上”，必须使用“on the duck's head”，不能只写“on the duck”。" },
+        { role: "system", content: "你为中国小学四年级学生提供英文组句支架。只返回 JSON：verbs(string[2-3])、recommendedVerbForm(string)、tenseHint(简短中文)、structureId(string)、conjunctions(string[])、importantWords({word:string,chinese:string}[])。入门 beginner 模式额外返回 referenceSentence(string)，是一个自然、简单、语法正确、包含全部目标词和必要关系词、带末尾标点的完整英文句子。系统会从此句自动生成词块，不要另写 chunks。recommendedVerbForm 必须是 referenceSentence 中实际使用的动词形式，例如正在穿鞋推荐 wearing，不能推荐 wear。importantWords 提取 2-5 个表达中文想法的简单词，不要重复目标词；入门模式必须全部实际出现在 referenceSentence 中，必要介词、冠词及重复词也必须完整保留。structureId 只能是 have, like, this-is, is, can-see, use-to, there-is, present, past, progressive，时态必须与句子一致。中文表达别扭时优先表达合理意思，例如“穿着厨房的鞋子在做饭”可写 I am wearing shoes and cooking in the kitchen.，不要写穿着厨房。中文“花在鸭子头上”要写 on the duck's head，不能只写 on the duck。不要解释语法术语；进阶 independent 模式只给词和提示，禁止返回 referenceSentence、sentencePattern、chunks 或完整答案。" },
         { role: "user", content: JSON.stringify({ chineseSentence, targets, mode, safeFallback: fallback }) },
       ],
     }),
