@@ -455,3 +455,8 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 .student-access { display:flex; justify-content:center; padding: 12px; }
 .legacy-migration { max-width:680px; margin: 48px auto; }
 .legacy-actions { display:flex; flex-wrap:wrap; gap:12px; margin-top:20px; }
+
+.cloud-save-status { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0; padding: 12px 16px; border: 1px solid #d8c595; border-radius: 14px; background: #fff9e9; color: #705b25; }
+.cloud-save-status p { margin: 0; }
+
+.library-backup-controls { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }

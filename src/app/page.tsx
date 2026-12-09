@@ -126,6 +126,31 @@ function downloadFile(filename: string, contents: string, mimeType: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
+function parseLibraryBackup(raw: string): StudioData {
+  const value: unknown = JSON.parse(raw);
+  if (!value || typeof value !== "object") throw new Error("Invalid library backup.");
+  const backup = value as Record<string, unknown>;
+  const validWord = (value: unknown): value is VocabularyWord => {
+    if (!value || typeof value !== "object") return false;
+    const word = value as Record<string, unknown>;
+    return typeof word.id === "string" && !!word.id && typeof word.number === "number" && Number.isFinite(word.number) &&
+      typeof word.word === "string" && !!word.word && ["L1", "L2", "L3"].includes(String(word.level)) &&
+      typeof word.chinese === "string" && Array.isArray(word.collocations) && word.collocations.length === 3 && word.collocations.every((item) => typeof item === "string") &&
+      typeof word.image === "string" && typeof word.pronunciation === "string" && typeof word.fallbackStructure === "string" &&
+      (word.shareImage === undefined || typeof word.shareImage === "string") && (word.illustrationVersion === undefined || typeof word.illustrationVersion === "number");
+  };
+  const validWords = (words: unknown): words is VocabularyWord[] => Array.isArray(words) && words.every(validWord) && new Set(words.map((word) => word.id)).size === words.length;
+  if (backup.format !== "wordcraft-studio-backup" || backup.version !== 1 || !validWords(backup.words) || !Array.isArray(backup.folders)) throw new Error("Invalid or unsupported Wordcraft library backup.");
+  const folders = backup.folders;
+  if (!folders.every((value: unknown) => {
+    if (!value || typeof value !== "object") return false;
+    const folder = value as Record<string, unknown>;
+    return typeof folder.id === "string" && !!folder.id && typeof folder.name === "string" && !!folder.name && validWords(folder.words) &&
+      typeof folder.createdAt === "number" && Number.isFinite(folder.createdAt) && typeof folder.updatedAt === "number" && Number.isFinite(folder.updatedAt);
+  }) || new Set(folders.map((folder: ClassFolder) => folder.id)).size !== folders.length) throw new Error("Invalid folders in library backup.");
+  return { words: backup.words, folders: folders as ClassFolder[] };
+}
+
 function randomMatchSeed() {
   return Math.floor(Math.random() * 233280);
 }
@@ -164,6 +189,7 @@ export default function Home() {
   const [checking, setChecking] = useState(true);
   const [studentOnly, setStudentOnly] = useState(false);
   const [syncStatus, setSyncStatus] = useState<"idle" | "saving" | "error">("idle");
+  const [backupSnapshot, setBackupSnapshot] = useState<{ owner: string; data: StudioData } | null>(null);
   const authEpoch = useRef(0);
 
   useEffect(() => {
@@ -184,13 +210,20 @@ export default function Home() {
   // A previous account's pending save must not disable the new account's controls.
   useEffect(() => { setSyncStatus("idle"); }, [user?.id]);
 
+  useEffect(() => {
+    if (!user || syncStatus === "idle") return;
+    const warnBeforeLeaving = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", warnBeforeLeaving);
+    return () => window.removeEventListener("beforeunload", warnBeforeLeaving);
+  }, [syncStatus, user?.id]);
+
   const incomingClass = typeof window !== "undefined" && new URLSearchParams(window.location.search).has("classroom");
   if (checking && !incomingClass) return <main className="app-shell"><p role="status">Loading your account…</p></main>;
   if (!user && !studentOnly && !incomingClass) return <main className="app-shell"><TeacherAuth onSignedIn={(signedInUser) => { authEpoch.current += 1; setUser(signedInUser); setChecking(false); }} /><div className="student-access"><button type="button" className="btn btn-ghost" onClick={() => setStudentOnly(true)}>Join as a student</button></div></main>;
-  return <>{user && <div className="app-shell"><TeacherAccount user={user} saving={syncStatus === "saving"} beforeSignOut={() => syncStatus !== "error" || window.confirm("Some changes may not be saved. Sign out anyway?")} onSignOut={() => { authEpoch.current += 1; setUser(null); setStudentOnly(false); setSyncStatus("idle"); }} />{syncStatus !== "idle" && <p role="status">{syncStatus === "saving" ? "Saving your word library…" : "Some changes may not be saved. Keep this tab open and try again."}</p>}</div>}<HomeContent key={user?.id || "student"} user={user} studentOnly={!user} onSyncStatus={setSyncStatus} onTeacherSignIn={() => setStudentOnly(false)} /></>;
+  return <>{user && <div className="app-shell"><TeacherAccount user={user} saving={syncStatus === "saving"} beforeSignOut={() => syncStatus !== "error" || window.confirm("Some changes may not be saved. Sign out anyway?")} onSignOut={() => { authEpoch.current += 1; setUser(null); setStudentOnly(false); setSyncStatus("idle"); }} />{syncStatus !== "idle" && <div className="cloud-save-status" role="status"><p>{syncStatus === "saving" ? "Saving your word library…" : "Some changes could not be saved. Download a backup before reloading or signing out."}</p>{syncStatus === "error" && backupSnapshot?.owner === user.id && <button type="button" className="btn btn-mint" onClick={() => downloadFile("wordcraft-library-backup.json", JSON.stringify({ format: "wordcraft-studio-backup", version: 1, words: backupSnapshot.data.words, folders: backupSnapshot.data.folders }, null, 2), "application/json")}>Download library backup</button>}</div>}</div>}<HomeContent key={user?.id || "student"} user={user} studentOnly={!user} syncStatus={syncStatus} onSyncStatus={setSyncStatus} onBackupSnapshot={setBackupSnapshot} onTeacherSignIn={() => setStudentOnly(false)} /></>;
 }
 
-function HomeContent({ user, studentOnly, onSyncStatus, onTeacherSignIn }: { user: User | null; studentOnly: boolean; onSyncStatus: (status: "idle" | "saving" | "error") => void; onTeacherSignIn: () => void }) {
+function HomeContent({ user, studentOnly, syncStatus, onSyncStatus, onBackupSnapshot, onTeacherSignIn }: { user: User | null; studentOnly: boolean; syncStatus: "idle" | "saving" | "error"; onSyncStatus: (status: "idle" | "saving" | "error") => void; onBackupSnapshot: (snapshot: { owner: string; data: StudioData }) => void; onTeacherSignIn: () => void }) {
   const [phase, setPhase] = useState<Phase>("setup");
   const [mode, setMode] = useState<MatchMode>(studentOnly ? "student" : "solo");
   const [names, setNames] = useState(["Maya", "Leo", "June", "Sam"]);
@@ -235,6 +268,8 @@ function HomeContent({ user, studentOnly, onSyncStatus, onTeacherSignIn }: { use
   const skipInitialSave = useRef(true);
   const [legacyStudio, setLegacyStudio] = useState<StudioData | null>(null);
   const [migrationBusy, setMigrationBusy] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
   const scope = user?.id || "student";
   const contentMounted = useRef(false);
   useEffect(() => { contentMounted.current = true; return () => { contentMounted.current = false; }; }, []);
@@ -379,6 +414,48 @@ function HomeContent({ user, studentOnly, onSyncStatus, onTeacherSignIn }: { use
     } finally { setMigrationBusy(false); }
   };
 
+  const restoreBackup = async (file: File) => {
+    if (!user || syncStatus === "saving" || restoringBackup) return;
+    const previousStatus = syncStatus;
+    let writeStarted = false;
+    setRestoringBackup(true);
+    onSyncStatus("saving");
+    try {
+      const raw = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => typeof reader.result === "string" ? resolve(reader.result) : reject(new Error("Could not read the backup file."));
+        reader.onerror = () => reject(new Error("Could not read the backup file."));
+        reader.readAsText(file);
+      });
+      const data = parseLibraryBackup(raw);
+      await cloudSaveQueue.current;
+      const latest = await loadTeacherStudio(scope);
+      if (cloudConflict.current || latest.revision !== cloudRevision.current) throw new CloudStudioConflict();
+      if (!window.confirm(`Replace the current cloud library with this backup (${data.words.length} words and ${data.folders.length} folders)? This replaces the current library on all devices. Download a backup of the current library first if you need it.`)) {
+        onSyncStatus(previousStatus);
+        return;
+      }
+      const migrated = await migrateStudioImages(data, (image) => uploadStudioImage(image, scope));
+      writeStarted = true;
+      const savedRevision = await saveTeacherStudio(migrated.data, latest.revision, scope);
+      if (!contentMounted.current) return;
+      cloudRevision.current = savedRevision;
+      cloudConflict.current = false;
+      skipInitialSave.current = true;
+      resetVocabularyWords();
+      restoreStudio(migrated.data);
+      onSyncStatus("idle");
+      setStorageWarning(migrated.unresolved.length ? `Backup restored. Some old images could not be saved: ${migrated.unresolved.map((word) => word.word).join(", ")}. Their original links are preserved.` : "Backup restored successfully.");
+    } catch (error) {
+      if (!contentMounted.current) return;
+      if (error instanceof CloudStudioConflict || writeStarted) cloudConflict.current = true;
+      onSyncStatus(error instanceof CloudStudioConflict || writeStarted ? "error" : previousStatus);
+      setStorageWarning(error instanceof CloudStudioConflict ? "The cloud library changed elsewhere. Download a backup of this tab, then reload before restoring; nothing was replaced." : writeStarted ? "Could not confirm whether the cloud library was replaced. Download a backup of this tab, then reload to check the cloud library." : `Could not restore the backup: ${error instanceof Error ? error.message : "Invalid file."} Nothing was replaced.`);
+    } finally {
+      if (contentMounted.current) setRestoringBackup(false);
+    }
+  };
+
   useEffect(() => {
     if (typeof window === "undefined" || !window.location.search.includes("classroom=")) return;
     const incomingLink = window.location.href;
@@ -423,6 +500,11 @@ function HomeContent({ user, studentOnly, onSyncStatus, onTeacherSignIn }: { use
       }
     });
   }, [customWords, classFolders, storageReady, studentOnly, restoreStudio, scope, onSyncStatus]);
+
+  useEffect(() => {
+    if (!storageReady || studentOnly) return;
+    onBackupSnapshot({ owner: scope, data: { words: customWords, folders: classFolders } });
+  }, [customWords, classFolders, storageReady, studentOnly, scope, onBackupSnapshot]);
 
   useEffect(() => {
     if (!storageReady || studentOnly) return;
@@ -933,7 +1015,8 @@ function HomeContent({ user, studentOnly, onSyncStatus, onTeacherSignIn }: { use
   if (storageLoading) return <main className="app-shell"><p role="status">Loading your saved word library…</p></main>;
   if (legacyStudio) return <main className="app-shell"><section className="panel legacy-migration"><h2>Bring your saved words into your account</h2><p>This device has {legacyStudio.words.length} imported words and {legacyStudio.folders.length} class folders. Import them into this teacher account, or start with an empty library. Your original data stays on this device.</p>{storageWarning && <p role="alert">{storageWarning}</p>}<div className="legacy-actions"><button className="btn btn-primary" disabled={migrationBusy} onClick={importLegacyStudio}>{migrationBusy ? "Importing…" : "Import saved words"}</button><button className="btn btn-ghost" disabled={migrationBusy} onClick={() => { setLegacyStudio(null); setStorageReady(true); }}>Start empty</button></div></section></main>;
   if (!storageReady && !studentOnly) return <main className="app-shell"><section className="panel legacy-migration"><h2>Your library is unavailable</h2><p role="alert">{storageWarning}</p><button className="btn btn-ghost" onClick={() => window.location.reload()}>Try again</button></section></main>;
-  if (phase === "setup") return <>{studentOnly && <div className="app-shell"><button type="button" className="btn btn-ghost" onClick={onTeacherSignIn}>Teacher sign in</button></div>}<Setup studentOnly={studentOnly} mode={mode} setMode={selectMode} names={names} setNames={setNames} learnerLevel={learnerLevel} setLearnerLevel={setLearnerLevel} wordFocus={wordFocus} setWordFocus={setWordFocus} durationMinutes={durationMinutes} setDurationMinutes={setDurationMinutes} languageCheckMode={languageCheckMode} setLanguageCheckMode={setLanguageCheckMode} hideImagesUntilClick={hideImagesUntilClick} onHideImagesUntilClickChange={(hidden) => { setHideImagesUntilClick(hidden); saveHideImagesUntilClick(hidden, scope); }} startMatch={startMatch} studentLink={studentLink} setStudentLink={(value) => { setStudentLink(value); setStudentJoined(false); setStudentJoinNotice(null); }} studentJoined={studentJoined} studentJoinNotice={studentJoinNotice} onJoinTeacherLink={() => applyClassroomLink(studentLink)} shareUrl={shareUrl} shareNotice={shareNotice} onCreateStudentLink={createStudentLink} onCopyStudentLink={copyStudentLink} customWords={customWords} linkedClassWords={linkedClassWords} classFolders={classFolders} activeFolder={activeFolder} selectedLibraryIds={selectedLibraryIds} folderNameDraft={folderNameDraft} setFolderNameDraft={setFolderNameDraft} libraryQuery={libraryQuery} setLibraryQuery={setLibraryQuery} libraryLevel={libraryLevel} setLibraryLevel={setLibraryLevel} libraryTopic={libraryTopic} setLibraryTopic={setLibraryTopic} folderNotice={storageWarning || folderNotice} folderFileInputRef={folderFileInputRef} libraryWords={libraryWords} onSelectFolder={selectClassFolder} onNewFolder={startNewClassFolder} onCreateFolder={createClassFolder} onSaveFolder={saveActiveClassFolder} onDeleteFolder={deleteActiveClassFolder} onToggleLibraryWord={(id) => setSelectedLibraryIds((current) => current.includes(id) ? current.filter((wordId) => wordId !== id) : [...current, id])} onSelectVisibleWords={(ids) => setSelectedLibraryIds((current) => [...new Set([...current, ...ids])])} onClearVisibleWords={(ids) => setSelectedLibraryIds((current) => current.filter((id) => !ids.includes(id)))} onImportFolder={importClassFolder} onExportFolder={exportActiveClassFolder} studioDraft={studioDraft} setStudioDraft={setStudioDraft} studioNotice={storageWarning || studioNotice} importInputRef={importInputRef} onImport={importVocabulary} onImportFile={importFile} onGenerate={generateIllustration} onGenerateBatch={generateIllustrationBatch} onRequestBatchReminder={requestBatchReminder} batchReminderArmed={batchReminderArmed} onDelete={deleteCustomWord} generatingWordId={generatingWordId} illustrationBatch={illustrationBatch} /></>;
+  if (restoringBackup) return <main className="app-shell"><p role="status">Checking and restoring your library backup…</p></main>;
+  if (phase === "setup") return <>{!studentOnly && <div className="app-shell library-backup-controls"><button type="button" className="btn btn-ghost" onClick={() => downloadFile("wordcraft-library-backup.json", JSON.stringify({ format: "wordcraft-studio-backup", version: 1, words: customWords, folders: classFolders }, null, 2), "application/json")}>Export library backup</button><button type="button" className="btn btn-ghost" disabled={syncStatus === "saving"} onClick={() => backupInputRef.current?.click()}>Restore library backup</button><input ref={backupInputRef} aria-label="Choose library backup" type="file" accept="application/json,.json" hidden onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; if (file) void restoreBackup(file); }} /></div>}{studentOnly && <div className="app-shell"><button type="button" className="btn btn-ghost" onClick={onTeacherSignIn}>Teacher sign in</button></div>}<Setup studentOnly={studentOnly} mode={mode} setMode={selectMode} names={names} setNames={setNames} learnerLevel={learnerLevel} setLearnerLevel={setLearnerLevel} wordFocus={wordFocus} setWordFocus={setWordFocus} durationMinutes={durationMinutes} setDurationMinutes={setDurationMinutes} languageCheckMode={languageCheckMode} setLanguageCheckMode={setLanguageCheckMode} hideImagesUntilClick={hideImagesUntilClick} onHideImagesUntilClickChange={(hidden) => { setHideImagesUntilClick(hidden); saveHideImagesUntilClick(hidden, scope); }} startMatch={startMatch} studentLink={studentLink} setStudentLink={(value) => { setStudentLink(value); setStudentJoined(false); setStudentJoinNotice(null); }} studentJoined={studentJoined} studentJoinNotice={studentJoinNotice} onJoinTeacherLink={() => applyClassroomLink(studentLink)} shareUrl={shareUrl} shareNotice={shareNotice} onCreateStudentLink={createStudentLink} onCopyStudentLink={copyStudentLink} customWords={customWords} linkedClassWords={linkedClassWords} classFolders={classFolders} activeFolder={activeFolder} selectedLibraryIds={selectedLibraryIds} folderNameDraft={folderNameDraft} setFolderNameDraft={setFolderNameDraft} libraryQuery={libraryQuery} setLibraryQuery={setLibraryQuery} libraryLevel={libraryLevel} setLibraryLevel={setLibraryLevel} libraryTopic={libraryTopic} setLibraryTopic={setLibraryTopic} folderNotice={storageWarning || folderNotice} folderFileInputRef={folderFileInputRef} libraryWords={libraryWords} onSelectFolder={selectClassFolder} onNewFolder={startNewClassFolder} onCreateFolder={createClassFolder} onSaveFolder={saveActiveClassFolder} onDeleteFolder={deleteActiveClassFolder} onToggleLibraryWord={(id) => setSelectedLibraryIds((current) => current.includes(id) ? current.filter((wordId) => wordId !== id) : [...current, id])} onSelectVisibleWords={(ids) => setSelectedLibraryIds((current) => [...new Set([...current, ...ids])])} onClearVisibleWords={(ids) => setSelectedLibraryIds((current) => current.filter((id) => !ids.includes(id)))} onImportFolder={importClassFolder} onExportFolder={exportActiveClassFolder} studioDraft={studioDraft} setStudioDraft={setStudioDraft} studioNotice={storageWarning || studioNotice} importInputRef={importInputRef} onImport={importVocabulary} onImportFile={importFile} onGenerate={generateIllustration} onGenerateBatch={generateIllustrationBatch} onRequestBatchReminder={requestBatchReminder} batchReminderArmed={batchReminderArmed} onDelete={deleteCustomWord} generatingWordId={generatingWordId} illustrationBatch={illustrationBatch} /></>;
   if (phase === "finished" && match) return <Summary match={match} restart={() => { clearMatch(scope); setPhase("setup"); setMatch(null); }} />;
   if (!match || !activePlayer) return null;
 
@@ -1192,7 +1275,7 @@ function IllustrationStudio({ customWords, studioDraft, setStudioDraft, studioNo
   const activeWords = illustrationBatch?.active.map((id) => customWords.find((word) => word.id === id)?.word).filter(Boolean) || [];
 
   return <section className="panel illustration-studio">
-    <div className="studio-heading"><div><div className="eyebrow">Teacher word studio · 词汇插画工作室</div><h2>Bring your own vocabulary to life</h2><p className="subtle">Add your words, then make the whole set ready in one pass. Your set stays on this device.</p></div><div className="studio-count-wrap"><span className="studio-count">{customWords.length}<small>your words</small></span><div className="batch-action"><button className="btn btn-primary batch-button" disabled={!missingCount || illustrationBatch !== null || generatingWordId !== null} onClick={() => onGenerateBatch(missingWords.map((word) => word.id))}>{illustrationBatch ? `${illustrationBatch.processed}/${illustrationBatch.total} processed` : "Generate missing or unavailable art"}</button><small className="batch-estimate-hint">{illustrationBatch ? "Live estimate shown below" : missingCount ? `Estimated ${formatBatchEstimate(missingCount)} · up to ${Math.min(ILLUSTRATION_BATCH_CONCURRENCY, missingCount)} at once` : "All imported words are illustrated"}</small></div></div></div>
+    <div className="studio-heading"><div><div className="eyebrow">Teacher word studio · 词汇插画工作室</div><h2>Bring your own vocabulary to life</h2><p className="subtle">Add your words, then make the whole set ready in one pass. Your set saves to your teacher account.</p></div><div className="studio-count-wrap"><span className="studio-count">{customWords.length}<small>your words</small></span><div className="batch-action"><button className="btn btn-primary batch-button" disabled={!missingCount || illustrationBatch !== null || generatingWordId !== null} onClick={() => onGenerateBatch(missingWords.map((word) => word.id))}>{illustrationBatch ? `${illustrationBatch.processed}/${illustrationBatch.total} processed` : "Generate missing or unavailable art"}</button><small className="batch-estimate-hint">{illustrationBatch ? "Live estimate shown below" : missingCount ? `Estimated ${formatBatchEstimate(missingCount)} · up to ${Math.min(ILLUSTRATION_BATCH_CONCURRENCY, missingCount)} at once` : "All imported words are illustrated"}</small></div></div></div>
     {illustrationBatch && <div className="batch-progress-panel" aria-live="polite" aria-label="Illustration batch progress">
       <div className="batch-progress-header"><div><b>Batch drawing in progress</b><small>Each image can take up to 1 minute. Three images can render at once, and results save as they arrive.</small></div><div className="batch-progress-score"><strong>{progressPercent}%</strong><span>{illustrationBatch.completed} ready{illustrationBatch.failed.length ? ` · ${illustrationBatch.failed.length} failed` : ""}</span></div></div>
       <div className="batch-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={illustrationBatch.total} aria-valuenow={illustrationBatch.processed} aria-label={`${illustrationBatch.processed} of ${illustrationBatch.total} illustrations processed`}><span style={{ width: `${progressPercent}%` }} /></div>

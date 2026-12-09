@@ -134,8 +134,139 @@ describe("cloud library safety", () => {
     fireEvent.change(input, { target: { value: "compass, direction, L1" } });
     fireEvent.click(screen.getByRole("button", { name: "Add words" }));
     await waitFor(() => expect((screen.getByRole("button", { name: "Sign out" }) as HTMLButtonElement).disabled).toBe(false));
-    expect(screen.getByText(/Some changes may not be saved\. Keep this tab open/)).toBeTruthy();
+    expect(screen.getByText(/Some changes could not be saved/)).toBeTruthy();
     expect(mocks.saveCloud).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks leaving while saving and allows it once the save finishes", async () => {
+    let finish!: (revision: number) => void;
+    mocks.getUser.mockResolvedValue({ data: { user: teacherA }, error: null });
+    mocks.saveCloud.mockReturnValue(new Promise<number>((resolve) => { finish = resolve; }));
+    render(createElement(Home));
+    const input = await screen.findByPlaceholderText(/Or paste words here/);
+    fireEvent.change(input, { target: { value: "apple, fruit, L1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add words" }));
+    await screen.findByText("Saving your word library…");
+    expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
+    await waitFor(() => expect(mocks.saveCloud).toHaveBeenCalled());
+    await act(async () => finish(2));
+    await waitFor(() => expect(screen.queryByText("Saving your word library…")).toBeNull());
+    expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
+  });
+
+  it("exports unsaved words and folders after a failed save", async () => {
+    const folder = { id: "first", name: "First", words: [aWord], createdAt: 1, updatedAt: 1 };
+    mocks.getUser.mockResolvedValue({ data: { user: teacherA }, error: null });
+    mocks.loadCloud.mockResolvedValue({ data: { words: [aWord], folders: [folder] }, revision: 1 });
+    mocks.saveCloud.mockRejectedValue(new Error("network unavailable"));
+    let blob: Blob | undefined;
+    const originalCreate = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+    const originalRevoke = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: vi.fn((value: Blob) => { blob = value; return "blob:test"; }) });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: vi.fn() });
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      render(createElement(Home));
+      const input = await screen.findByPlaceholderText(/Or paste words here/);
+      fireEvent.change(input, { target: { value: "newword, meaning, L1" } });
+      fireEvent.click(screen.getByRole("button", { name: "Add words" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Download library backup" }));
+      const raw = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsText(blob!);
+      });
+      const backup = JSON.parse(raw);
+      expect(backup.format).toBe("wordcraft-studio-backup");
+      expect(backup.words.map((word: VocabularyWord) => word.word)).toContain("newword");
+      expect(backup.folders[0].name).toBe("First");
+      expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
+      await waitFor(() => expect(URL.revokeObjectURL).toHaveBeenCalled());
+    } finally {
+      anchorClick.mockRestore();
+      if (originalCreate) Object.defineProperty(URL, "createObjectURL", originalCreate); else Reflect.deleteProperty(URL, "createObjectURL");
+      if (originalRevoke) Object.defineProperty(URL, "revokeObjectURL", originalRevoke); else Reflect.deleteProperty(URL, "revokeObjectURL");
+    }
+  });
+
+  it("validates and restores an explicitly confirmed backup after migrating images", async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: teacherA }, error: null });
+    mocks.loadCloud.mockResolvedValue({ data: bData, revision: 5 });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const folder = { id: "first", name: "First", words: [aWord], createdAt: 1, updatedAt: 1 };
+    const data = { words: [aWord], folders: [folder] };
+    const backup = new File([JSON.stringify({ format: "wordcraft-studio-backup", version: 1, ...data })], "backup.json", { type: "application/json" });
+    render(createElement(Home));
+    await screen.findByText(teacherA.email);
+    await screen.findByRole("button", { name: "Restore library backup" });
+    fireEvent.change(screen.getByLabelText("Choose library backup"), { target: { files: [backup] } });
+    await waitFor(() => expect(mocks.saveCloud).toHaveBeenCalledWith(data, 5, teacherA.id));
+    expect(confirm).toHaveBeenCalled();
+    expect(mocks.migrateImages).toHaveBeenCalledWith(data, expect.any(Function));
+    expect((await screen.findAllByText("wordonlyfora")).length).toBeGreaterThan(0);
+    confirm.mockRestore();
+  });
+
+  it("refuses invalid backups and changed cloud revisions without replacing anything", async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: teacherA }, error: null });
+    mocks.loadCloud.mockResolvedValueOnce({ data: bData, revision: 1 }).mockResolvedValue({ data: bData, revision: 2 });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(createElement(Home));
+    await screen.findByRole("button", { name: "Restore library backup" });
+    const input = screen.getByLabelText("Choose library backup");
+    fireEvent.change(input, { target: { files: [new File(['{"format":"wordcraft-studio-backup","version":1,"words":[{}],"folders":[]}'], "invalid.json")] } });
+    await screen.findAllByText(/Could not restore the backup/);
+    expect(mocks.saveCloud).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText("Choose library backup"), { target: { files: [new File([JSON.stringify({ format: "wordcraft-studio-backup", version: 1, ...aData })], "valid.json")] } });
+    await screen.findAllByText(/The cloud library changed elsewhere/);
+    expect(mocks.saveCloud).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(screen.getAllByText("wordonlyforb").length).toBeGreaterThan(0);
+    confirm.mockRestore();
+  });
+
+  it("does not replace the library if confirmation is declined", async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: teacherA }, error: null });
+    mocks.loadCloud.mockResolvedValue({ data: bData, revision: 1 });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(createElement(Home));
+    await screen.findByRole("button", { name: "Restore library backup" });
+    fireEvent.change(screen.getByLabelText("Choose library backup"), { target: { files: [new File([JSON.stringify({ format: "wordcraft-studio-backup", version: 1, ...aData })], "backup.json")] } });
+    await waitFor(() => expect(confirm).toHaveBeenCalled());
+    expect(mocks.migrateImages).not.toHaveBeenCalled();
+    expect(mocks.saveCloud).not.toHaveBeenCalled();
+    expect((await screen.findAllByText("wordonlyforb")).length).toBeGreaterThan(0);
+    confirm.mockRestore();
+  });
+
+  it("keeps the current library if another device saves during restore", async () => {
+    const { CloudStudioConflict } = await import("@/lib/teacher-cloud");
+    mocks.getUser.mockResolvedValue({ data: { user: teacherA }, error: null });
+    mocks.loadCloud.mockResolvedValue({ data: bData, revision: 1 });
+    mocks.saveCloud.mockRejectedValue(new CloudStudioConflict());
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(createElement(Home));
+    await screen.findByRole("button", { name: "Restore library backup" });
+    fireEvent.change(screen.getByLabelText("Choose library backup"), { target: { files: [new File([JSON.stringify({ format: "wordcraft-studio-backup", version: 1, ...aData })], "backup.json")] } });
+    await screen.findAllByText(/The cloud library changed elsewhere/);
+    expect(mocks.saveCloud).toHaveBeenCalledWith(aData, 1, teacherA.id);
+    expect(screen.getAllByText("wordonlyforb").length).toBeGreaterThan(0);
+    confirm.mockRestore();
+  });
+
+  it("keeps a backup available if a restore write has an uncertain outcome", async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: teacherA }, error: null });
+    mocks.loadCloud.mockResolvedValue({ data: bData, revision: 1 });
+    mocks.saveCloud.mockRejectedValue(new Error("Network disconnected"));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(createElement(Home));
+    await screen.findByRole("button", { name: "Restore library backup" });
+    fireEvent.change(screen.getByLabelText("Choose library backup"), { target: { files: [new File([JSON.stringify({ format: "wordcraft-studio-backup", version: 1, ...aData })], "backup.json")] } });
+    await screen.findAllByText(/Could not confirm whether the cloud library was replaced/);
+    expect(screen.getByRole("button", { name: "Download library backup" })).toBeTruthy();
+    expect(screen.getAllByText("wordonlyforb").length).toBeGreaterThan(0);
+    confirm.mockRestore();
   });
 
   it("preserves the selected folder when a migrated image is saved", async () => {
