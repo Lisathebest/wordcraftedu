@@ -1,6 +1,5 @@
 export const PENDING_WORD_IMAGE = "/illustration-studio/pending-word.svg";
-// Bump this whenever the house prompt changes so cached illustrations are
-// redrawn instead of silently keeping an older, semantically unreliable image.
+// Track which prompt produced an image while preserving older artwork.
 export const ILLUSTRATION_STYLE_VERSION = 4;
 
 /** True only for an illustration created by the studio, not a vocabulary placeholder. */

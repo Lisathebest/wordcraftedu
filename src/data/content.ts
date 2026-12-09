@@ -41,6 +41,13 @@ export const vocabulary: VocabularyWord[] = [...fullVocabulary];
 
 export const vocabularyById = Object.fromEntries(vocabulary.map((item) => [item.id, item]));
 
+/** Clear account-specific words without replacing the shared references used by the game. */
+export function resetVocabularyWords() {
+  vocabulary.splice(0, vocabulary.length, ...fullVocabulary);
+  for (const id of Object.keys(vocabularyById)) delete vocabularyById[id];
+  for (const item of fullVocabulary) vocabularyById[item.id] = item;
+}
+
 /** Add teacher-created words to the in-memory catalog so the existing game loop can use them. */
 export function registerVocabularyWords(words: VocabularyWord[]) {
   for (const item of words) {

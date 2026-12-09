@@ -1,14 +1,18 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { fullVocabulary, registerVocabularyWords, vocabularyById } from "@/data/content";
+import { fullVocabulary, registerVocabularyWords, resetVocabularyWords, vocabularyById } from "@/data/content";
 import { chineseVocabulary } from "@/data/chinese-vocabulary";
 import { makeClassFolder, parseClassFolderExport, removeClassFolder, serializeClassFolder, serializeClassFolderCsv, updateClassFolder, type ClassFolder } from "@/lib/classroom-folders";
 import { evaluateFast, evaluateRules, evaluationCacheKey } from "@/lib/evaluation";
 import { applyEvaluation, createMatch, notePronunciation, recordGrammarMistake, summarize, tick } from "@/lib/game-engine";
 import { createClassroomLink, hydrateSharedWords, readClassroomLink, type ClassroomLearnerLevel, type ClassroomWordFocus } from "@/lib/classroom-link";
 import { ILLUSTRATION_STYLE_VERSION, isGeneratedIllustration, PENDING_WORD_IMAGE } from "@/lib/illustration";
-import { clearMatch, loadClassFolders, loadCustomWords, loadHideImagesUntilClick, loadMatch, loadSettings, saveClassFolders, saveCustomWords, saveHideImagesUntilClick, saveHistory, saveMatch, saveSettings } from "@/lib/storage";
+import { clearMatch, loadStudioData, loadHideImagesUntilClick, loadMatch, loadSettings, saveHideImagesUntilClick, saveHistory, saveMatch, saveSettings, type StudioData } from "@/lib/storage";
+import { CloudStudioConflict, loadTeacherStudio, saveTeacherStudio, migrateStudioImages, uploadStudioImage } from "@/lib/teacher-cloud";
+import { createSupabaseBrowserClient } from "@/lib/supabase/browser";
+import { TeacherAuth, TeacherAccount } from "@/app/teacher-auth";
+import type { User } from "@supabase/supabase-js";
 import type { EvaluationResult, InputMethod, LanguageCheckMode, Level, MatchMode, MatchState, VocabularyWord } from "@/types/game";
 import { MatchBingoBoard } from "@/app/match-bingo-board";
 import { FeedbackPanel } from "@/app/feedback-panel";
@@ -85,6 +89,31 @@ function uniqueVocabularyWords(words: VocabularyWord[]) {
   });
 }
 
+/** Apply only the image changes from a saved snapshot, preserving newer edits. */
+function migratedImageChanges(before: StudioData, after: StudioData) {
+  const previous = [...before.words, ...before.folders.flatMap((folder) => folder.words)];
+  const updated = [...after.words, ...after.folders.flatMap((folder) => folder.words)];
+  const changes = new Map<string, Pick<VocabularyWord, "image" | "shareImage">>();
+  previous.forEach((word, index) => {
+    const next = updated[index];
+    if (next && word.id === next.id && (word.image !== next.image || word.shareImage !== next.shareImage)) {
+      changes.set(`${word.id}\0${word.image}`, { image: next.image, shareImage: next.shareImage });
+    }
+  });
+  return changes;
+}
+
+function mergeMigratedImages(words: VocabularyWord[], changes: Map<string, Pick<VocabularyWord, "image" | "shareImage">>) {
+  let changed = false;
+  const next = words.map((word) => {
+    const update = changes.get(`${word.id}\0${word.image}`);
+    if (!update || (word.image === update.image && word.shareImage === update.shareImage)) return word;
+    changed = true;
+    return { ...word, ...update };
+  });
+  return changed ? next : words;
+}
+
 function downloadFile(filename: string, contents: string, mimeType: string) {
   const blob = new Blob([contents], { type: mimeType });
   const url = URL.createObjectURL(blob);
@@ -131,8 +160,39 @@ function formatBatchClock(timestamp: number) {
 }
 
 export default function Home() {
+  const [user, setUser] = useState<User | null>(null);
+  const [checking, setChecking] = useState(true);
+  const [studentOnly, setStudentOnly] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<"idle" | "saving" | "error">("idle");
+  const authEpoch = useRef(0);
+
+  useEffect(() => {
+    const client = createSupabaseBrowserClient();
+    if (!client) { setChecking(false); return; }
+    let active = true;
+    const requestEpoch = authEpoch.current;
+    const { data: { subscription } } = client.auth.onAuthStateChange((_event, session) => {
+      if (active) { authEpoch.current += 1; setUser(session?.user ?? null); setChecking(false); }
+    });
+    // A slower getUser response must not override a later sign-in or sign-out.
+    void client.auth.getUser().then(({ data }) => {
+      if (active && authEpoch.current === requestEpoch) { setUser(data.user); setChecking(false); }
+    }).catch(() => { if (active && authEpoch.current === requestEpoch) setChecking(false); });
+    return () => { active = false; subscription.unsubscribe(); };
+  }, []);
+
+  // A previous account's pending save must not disable the new account's controls.
+  useEffect(() => { setSyncStatus("idle"); }, [user?.id]);
+
+  const incomingClass = typeof window !== "undefined" && new URLSearchParams(window.location.search).has("classroom");
+  if (checking && !incomingClass) return <main className="app-shell"><p role="status">Loading your account…</p></main>;
+  if (!user && !studentOnly && !incomingClass) return <main className="app-shell"><TeacherAuth onSignedIn={(signedInUser) => { authEpoch.current += 1; setUser(signedInUser); setChecking(false); }} /><div className="student-access"><button type="button" className="btn btn-ghost" onClick={() => setStudentOnly(true)}>Join as a student</button></div></main>;
+  return <>{user && <div className="app-shell"><TeacherAccount user={user} saving={syncStatus === "saving"} beforeSignOut={() => syncStatus !== "error" || window.confirm("Some changes may not be saved. Sign out anyway?")} onSignOut={() => { authEpoch.current += 1; setUser(null); setStudentOnly(false); setSyncStatus("idle"); }} />{syncStatus !== "idle" && <p role="status">{syncStatus === "saving" ? "Saving your word library…" : "Some changes may not be saved. Keep this tab open and try again."}</p>}</div>}<HomeContent key={user?.id || "student"} user={user} studentOnly={!user} onSyncStatus={setSyncStatus} onTeacherSignIn={() => setStudentOnly(false)} /></>;
+}
+
+function HomeContent({ user, studentOnly, onSyncStatus, onTeacherSignIn }: { user: User | null; studentOnly: boolean; onSyncStatus: (status: "idle" | "saving" | "error") => void; onTeacherSignIn: () => void }) {
   const [phase, setPhase] = useState<Phase>("setup");
-  const [mode, setMode] = useState<MatchMode>("solo");
+  const [mode, setMode] = useState<MatchMode>(studentOnly ? "student" : "solo");
   const [names, setNames] = useState(["Maya", "Leo", "June", "Sam"]);
   const [learnerLevel, setLearnerLevel] = useState<LearnerLevel>("developing");
   const [wordFocus, setWordFocus] = useState<WordFocus>("mixed");
@@ -165,6 +225,19 @@ export default function Home() {
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const folderFileInputRef = useRef<HTMLInputElement | null>(null);
   const [storageReady, setStorageReady] = useState(false);
+  const [storageLoading, setStorageLoading] = useState(true);
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const [matchStorageWarning, setMatchStorageWarning] = useState(false);
+  const storageSaveRevision = useRef(0);
+  const cloudRevision = useRef<number | null>(null);
+  const cloudSaveQueue = useRef<Promise<void>>(Promise.resolve());
+  const cloudConflict = useRef(false);
+  const skipInitialSave = useRef(true);
+  const [legacyStudio, setLegacyStudio] = useState<StudioData | null>(null);
+  const [migrationBusy, setMigrationBusy] = useState(false);
+  const scope = user?.id || "student";
+  const contentMounted = useRef(false);
+  useEffect(() => { contentMounted.current = true; return () => { contentMounted.current = false; }; }, []);
   const [match, setMatch] = useState<MatchState | null>(null);
   const [playerSelectionRevision, setPlayerSelectionRevision] = useState(0);
   const [selected, setSelected] = useState<string[]>([]);
@@ -189,6 +262,7 @@ export default function Home() {
   const definitionHoldTimer = useRef<number | null>(null);
 
   const selectMode = (nextMode: MatchMode) => {
+    if (studentOnly && nextMode !== "student") return;
     setMode(nextMode);
     if (nextMode !== "student") {
       setStudentJoined(false);
@@ -248,24 +322,62 @@ export default function Home() {
   useEffect(() => () => clearDefinitionHold(), [clearDefinitionHold]);
   useEffect(() => setRevealedDefinitions(new Set()), [activePlayer?.id, match?.id]);
 
-  useEffect(() => {
-    const savedWords = loadCustomWords();
-    if (savedWords.length) { registerVocabularyWords(savedWords); setCustomWords(savedWords); }
-    const savedFolders = loadClassFolders();
-    if (savedFolders.length) {
-      registerVocabularyWords(savedFolders.flatMap((folder) => folder.words));
-      setClassFolders(savedFolders);
-      setActiveFolderId(savedFolders[0].id);
-      setSelectedLibraryIds(savedFolders[0].words.map((word) => word.id));
-      setFolderNameDraft(savedFolders[0].name);
-    }
-    const settings = loadSettings();
-    if (settings) { setMode(settings.mode); setNames(settings.names.length ? settings.names : names); setLanguageCheckMode(settings.languageCheckMode === "ai" ? "ai" : "fast"); }
-    setHideImagesUntilClick(loadHideImagesUntilClick());
-    const restored = loadMatch();
-    if (restored?.status === "playing" && restored.remainingSeconds > 0) { setMatch(restored); setPhase("playing"); }
-    setStorageReady(true);
+  const restoreStudio = useCallback((data: StudioData) => {
+    if (!contentMounted.current) return;
+    registerVocabularyWords(data.words);
+    registerVocabularyWords(data.folders.flatMap((folder) => folder.words));
+    setCustomWords(data.words);
+    setClassFolders(data.folders);
+    setActiveFolderId(data.folders[0]?.id || null);
+    setSelectedLibraryIds(data.folders[0]?.words.map((word) => word.id) || []);
+    setFolderNameDraft(data.folders[0]?.name || "");
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    resetVocabularyWords();
+    const settings = loadSettings(scope);
+    if (settings) { if (!studentOnly) setMode(settings.mode); setNames(settings.names.length ? settings.names : names); setLanguageCheckMode(settings.languageCheckMode === "ai" ? "ai" : "fast"); }
+    setHideImagesUntilClick(loadHideImagesUntilClick(scope));
+    if (studentOnly) { setStorageReady(true); setStorageLoading(false); return () => { cancelled = true; }; }
+    void (async () => {
+      try {
+        const cloud = await loadTeacherStudio(scope);
+        if (cancelled) return;
+        cloudRevision.current = cloud.revision;
+        if (cloud.data) {
+          restoreStudio(cloud.data);
+          setStorageReady(true);
+        } else {
+          let local: StudioData | null = null;
+          try { local = await loadStudioData(); } catch { /* Existing browser data is never overwritten. */ }
+          if (cancelled) return;
+          if (local && (local.words.length || local.folders.length)) setLegacyStudio(local);
+          else setStorageReady(true);
+        }
+        const restored = loadMatch((wordId) => vocabularyById[wordId]?.image, scope);
+        if (restored?.status === "playing" && restored.remainingSeconds > 0) { setMatch(restored); setPhase("playing"); }
+      } catch {
+        if (!cancelled) setStorageWarning("Could not load your cloud library. Your saved data has not been changed. Check your connection and reload.");
+      } finally { if (!cancelled) setStorageLoading(false); }
+    })();
+    return () => { cancelled = true; };
+  }, [restoreStudio, scope, studentOnly]);
+
+  const importLegacyStudio = async () => {
+    if (!legacyStudio || migrationBusy) return;
+    setMigrationBusy(true);
+    try {
+      const result = await migrateStudioImages(legacyStudio, (image) => uploadStudioImage(image, scope));
+      cloudRevision.current = await saveTeacherStudio(result.data, null, scope);
+      restoreStudio(result.data);
+      setLegacyStudio(null);
+      setStorageReady(true);
+      if (result.unresolved.length) setStorageWarning(`Words imported. ${result.unresolved.length} old image(s) could not be saved: ${result.unresolved.map((word) => word.word).join(", ")}. Their old links and your local copy are preserved; redraw them if needed.`);
+    } catch (error) {
+      setStorageWarning(error instanceof Error ? error.message : "Could not import the old library. Your original data is still on this device.");
+    } finally { setMigrationBusy(false); }
+  };
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.location.search.includes("classroom=")) return;
@@ -274,11 +386,51 @@ export default function Home() {
     applyClassroomLink(incomingLink);
   }, [applyClassroomLink]);
 
-  useEffect(() => { if (storageReady) saveCustomWords(customWords); }, [customWords, storageReady]);
+  useEffect(() => {
+    if (!storageReady || studentOnly) return;
+    if (skipInitialSave.current) { skipInitialSave.current = false; return; }
+    if (cloudConflict.current) { onSyncStatus("error"); return; }
+    const revision = ++storageSaveRevision.current;
+    onSyncStatus("saving");
+    const snapshot: StudioData = { words: customWords, folders: classFolders };
+    cloudSaveQueue.current = cloudSaveQueue.current.catch(() => {}).then(async () => {
+      if (cloudConflict.current) { if (contentMounted.current) onSyncStatus("error"); return; }
+      try {
+        const migrated = await migrateStudioImages(snapshot, (image) => uploadStudioImage(image, scope));
+        cloudRevision.current = await saveTeacherStudio(migrated.data, cloudRevision.current, scope);
+        if (contentMounted.current && revision === storageSaveRevision.current) {
+          const changes = migratedImageChanges(snapshot, migrated.data);
+          if (changes.size) {
+            setCustomWords((current) => mergeMigratedImages(current, changes));
+            setClassFolders((current) => {
+              let changed = false;
+              const next = current.map((folder) => {
+                const words = mergeMigratedImages(folder.words, changes);
+                if (words === folder.words) return folder;
+                changed = true;
+                return { ...folder, words };
+              });
+              return changed ? next : current;
+            });
+          }
+          onSyncStatus("idle");
+          setStorageWarning(migrated.unresolved.length ? `Some old images could not be saved: ${migrated.unresolved.map((word) => word.word).join(", ")}. Their original links are preserved.` : null);
+        }
+      } catch (error) {
+        if (error instanceof CloudStudioConflict) cloudConflict.current = true;
+        if (contentMounted.current) onSyncStatus("error");
+        if (contentMounted.current) setStorageWarning(error instanceof Error ? `${error.message} Your changes may not be saved.` : "Could not save your cloud library. Your changes may not be saved.");
+      }
+    });
+  }, [customWords, classFolders, storageReady, studentOnly, restoreStudio, scope, onSyncStatus]);
 
-  useEffect(() => { if (storageReady) saveSettings({ mode, names, languageCheckMode }); }, [mode, names, languageCheckMode, storageReady]);
+  useEffect(() => {
+    if (!storageReady || studentOnly) return;
+    registerVocabularyWords(customWords);
+    registerVocabularyWords(classFolders.flatMap((folder) => folder.words));
+  }, [customWords, classFolders, storageReady, studentOnly]);
 
-  useEffect(() => { if (storageReady) saveClassFolders(classFolders); }, [classFolders, storageReady]);
+  useEffect(() => { if (storageReady) saveSettings({ mode, names, languageCheckMode }, scope); }, [mode, names, languageCheckMode, storageReady, scope]);
 
   useEffect(() => {
     if (phase !== "playing" || !match || match.status !== "playing") return;
@@ -292,7 +444,7 @@ export default function Home() {
     if (phase === "playing") window.scrollTo({ top: 0, left: 0, behavior: "auto" });
   }, [phase]);
 
-  useEffect(() => { if (match) saveMatch(match); }, [match]);
+  useEffect(() => { if (match) setMatchStorageWarning(!saveMatch(match, scope)); }, [match]);
 
   useEffect(() => {
     if (!illustrationBatch) return;
@@ -302,7 +454,7 @@ export default function Home() {
   }, [illustrationBatch]);
 
   useEffect(() => {
-    if (match?.status === "finished" && phase === "playing") { saveHistory(match); setPhase("finished"); }
+    if (match?.status === "finished" && phase === "playing") { saveHistory(match, scope); setPhase("finished"); }
   }, [match, phase]);
 
   const importVocabulary = (raw: string) => {
@@ -432,16 +584,16 @@ export default function Home() {
   };
 
   const fetchIllustration = async (target: VocabularyWord) => {
-    const response = await fetch("/api/generate-illustration", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ word: target.word, translation: target.chinese }), signal: AbortSignal.timeout(ILLUSTRATION_REQUEST_TIMEOUT_MS) });
-    const payload = await response.json() as { image?: string; source?: string; message?: string };
+    const response = await fetch("/api/generate-illustration", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ word: target.word, translation: target.chinese, expectedUserId: scope }), signal: AbortSignal.timeout(ILLUSTRATION_REQUEST_TIMEOUT_MS) });
+    const payload = await response.json() as { image?: string; shareImage?: string; source?: string; message?: string };
     if (!response.ok || payload.source !== "ai" || !payload.image) throw new Error(payload.message || "No illustration returned");
-    return { ...target, image: payload.image, illustrationVersion: ILLUSTRATION_STYLE_VERSION };
+    return { ...target, image: payload.image, shareImage: payload.shareImage, illustrationVersion: ILLUSTRATION_STYLE_VERSION };
   };
 
   const saveIllustration = (updated: VocabularyWord) => {
     registerVocabularyWords([updated]);
     setCustomWords((current) => current.map((item) => item.id === updated.id ? updated : item));
-    setClassFolders((current) => current.map((folder) => ({ ...folder, words: folder.words.map((item) => item.id === updated.id ? { ...item, image: updated.image, illustrationVersion: ILLUSTRATION_STYLE_VERSION } : item) })));
+    setClassFolders((current) => current.map((folder) => ({ ...folder, words: folder.words.map((item) => item.id === updated.id ? { ...item, image: updated.image, shareImage: updated.shareImage, illustrationVersion: ILLUSTRATION_STYLE_VERSION } : item) })));
   };
 
   const requestBatchReminder = async () => {
@@ -778,13 +930,17 @@ export default function Home() {
     startAttempt();
   };
 
-  if (phase === "setup") return <Setup mode={mode} setMode={selectMode} names={names} setNames={setNames} learnerLevel={learnerLevel} setLearnerLevel={setLearnerLevel} wordFocus={wordFocus} setWordFocus={setWordFocus} durationMinutes={durationMinutes} setDurationMinutes={setDurationMinutes} languageCheckMode={languageCheckMode} setLanguageCheckMode={setLanguageCheckMode} hideImagesUntilClick={hideImagesUntilClick} onHideImagesUntilClickChange={(hidden) => { setHideImagesUntilClick(hidden); saveHideImagesUntilClick(hidden); }} startMatch={startMatch} studentLink={studentLink} setStudentLink={(value) => { setStudentLink(value); setStudentJoined(false); setStudentJoinNotice(null); }} studentJoined={studentJoined} studentJoinNotice={studentJoinNotice} onJoinTeacherLink={() => applyClassroomLink(studentLink)} shareUrl={shareUrl} shareNotice={shareNotice} onCreateStudentLink={createStudentLink} onCopyStudentLink={copyStudentLink} customWords={customWords} linkedClassWords={linkedClassWords} classFolders={classFolders} activeFolder={activeFolder} selectedLibraryIds={selectedLibraryIds} folderNameDraft={folderNameDraft} setFolderNameDraft={setFolderNameDraft} libraryQuery={libraryQuery} setLibraryQuery={setLibraryQuery} libraryLevel={libraryLevel} setLibraryLevel={setLibraryLevel} libraryTopic={libraryTopic} setLibraryTopic={setLibraryTopic} folderNotice={folderNotice} folderFileInputRef={folderFileInputRef} libraryWords={libraryWords} onSelectFolder={selectClassFolder} onNewFolder={startNewClassFolder} onCreateFolder={createClassFolder} onSaveFolder={saveActiveClassFolder} onDeleteFolder={deleteActiveClassFolder} onToggleLibraryWord={(id) => setSelectedLibraryIds((current) => current.includes(id) ? current.filter((wordId) => wordId !== id) : [...current, id])} onSelectVisibleWords={(ids) => setSelectedLibraryIds((current) => [...new Set([...current, ...ids])])} onClearVisibleWords={(ids) => setSelectedLibraryIds((current) => current.filter((id) => !ids.includes(id)))} onImportFolder={importClassFolder} onExportFolder={exportActiveClassFolder} studioDraft={studioDraft} setStudioDraft={setStudioDraft} studioNotice={studioNotice} importInputRef={importInputRef} onImport={importVocabulary} onImportFile={importFile} onGenerate={generateIllustration} onGenerateBatch={generateIllustrationBatch} onRequestBatchReminder={requestBatchReminder} batchReminderArmed={batchReminderArmed} onDelete={deleteCustomWord} generatingWordId={generatingWordId} illustrationBatch={illustrationBatch} />;
-  if (phase === "finished" && match) return <Summary match={match} restart={() => { clearMatch(); setPhase("setup"); setMatch(null); }} />;
+  if (storageLoading) return <main className="app-shell"><p role="status">Loading your saved word library…</p></main>;
+  if (legacyStudio) return <main className="app-shell"><section className="panel legacy-migration"><h2>Bring your saved words into your account</h2><p>This device has {legacyStudio.words.length} imported words and {legacyStudio.folders.length} class folders. Import them into this teacher account, or start with an empty library. Your original data stays on this device.</p>{storageWarning && <p role="alert">{storageWarning}</p>}<div className="legacy-actions"><button className="btn btn-primary" disabled={migrationBusy} onClick={importLegacyStudio}>{migrationBusy ? "Importing…" : "Import saved words"}</button><button className="btn btn-ghost" disabled={migrationBusy} onClick={() => { setLegacyStudio(null); setStorageReady(true); }}>Start empty</button></div></section></main>;
+  if (!storageReady && !studentOnly) return <main className="app-shell"><section className="panel legacy-migration"><h2>Your library is unavailable</h2><p role="alert">{storageWarning}</p><button className="btn btn-ghost" onClick={() => window.location.reload()}>Try again</button></section></main>;
+  if (phase === "setup") return <>{studentOnly && <div className="app-shell"><button type="button" className="btn btn-ghost" onClick={onTeacherSignIn}>Teacher sign in</button></div>}<Setup studentOnly={studentOnly} mode={mode} setMode={selectMode} names={names} setNames={setNames} learnerLevel={learnerLevel} setLearnerLevel={setLearnerLevel} wordFocus={wordFocus} setWordFocus={setWordFocus} durationMinutes={durationMinutes} setDurationMinutes={setDurationMinutes} languageCheckMode={languageCheckMode} setLanguageCheckMode={setLanguageCheckMode} hideImagesUntilClick={hideImagesUntilClick} onHideImagesUntilClickChange={(hidden) => { setHideImagesUntilClick(hidden); saveHideImagesUntilClick(hidden, scope); }} startMatch={startMatch} studentLink={studentLink} setStudentLink={(value) => { setStudentLink(value); setStudentJoined(false); setStudentJoinNotice(null); }} studentJoined={studentJoined} studentJoinNotice={studentJoinNotice} onJoinTeacherLink={() => applyClassroomLink(studentLink)} shareUrl={shareUrl} shareNotice={shareNotice} onCreateStudentLink={createStudentLink} onCopyStudentLink={copyStudentLink} customWords={customWords} linkedClassWords={linkedClassWords} classFolders={classFolders} activeFolder={activeFolder} selectedLibraryIds={selectedLibraryIds} folderNameDraft={folderNameDraft} setFolderNameDraft={setFolderNameDraft} libraryQuery={libraryQuery} setLibraryQuery={setLibraryQuery} libraryLevel={libraryLevel} setLibraryLevel={setLibraryLevel} libraryTopic={libraryTopic} setLibraryTopic={setLibraryTopic} folderNotice={storageWarning || folderNotice} folderFileInputRef={folderFileInputRef} libraryWords={libraryWords} onSelectFolder={selectClassFolder} onNewFolder={startNewClassFolder} onCreateFolder={createClassFolder} onSaveFolder={saveActiveClassFolder} onDeleteFolder={deleteActiveClassFolder} onToggleLibraryWord={(id) => setSelectedLibraryIds((current) => current.includes(id) ? current.filter((wordId) => wordId !== id) : [...current, id])} onSelectVisibleWords={(ids) => setSelectedLibraryIds((current) => [...new Set([...current, ...ids])])} onClearVisibleWords={(ids) => setSelectedLibraryIds((current) => current.filter((id) => !ids.includes(id)))} onImportFolder={importClassFolder} onExportFolder={exportActiveClassFolder} studioDraft={studioDraft} setStudioDraft={setStudioDraft} studioNotice={storageWarning || studioNotice} importInputRef={importInputRef} onImport={importVocabulary} onImportFile={importFile} onGenerate={generateIllustration} onGenerateBatch={generateIllustrationBatch} onRequestBatchReminder={requestBatchReminder} batchReminderArmed={batchReminderArmed} onDelete={deleteCustomWord} generatingWordId={generatingWordId} illustrationBatch={illustrationBatch} /></>;
+  if (phase === "finished" && match) return <Summary match={match} restart={() => { clearMatch(scope); setPhase("setup"); setMatch(null); }} />;
   if (!match || !activePlayer) return null;
 
   const currentAttempt = feedbackSubmissionId ? match.submissions.find((submission) => submission.id === feedbackSubmissionId) : null;
 
   return <><main className="app-shell"><Header /><div className="content">
+    {matchStorageWarning && <div className="studio-notice" role="alert">This round could not be saved on this device. You can continue playing, but it may not be restored after a reload.</div>}
     <div className="game-top"><div className="game-title"><div className="eyebrow">{match.mode === "student" ? "Student table" : match.mode === "solo" ? "Individual practice" : "Team rotation"}</div><h2>{activePlayer.name}'s turn</h2></div><div className={`timer ${match.remainingSeconds < 90 ? "warning" : ""}`}><span className="timer-dot" />{formatTime(match.remainingSeconds)}</div><button className="btn btn-ghost" onClick={finishMatch}>End round</button></div>
     {match.mode === "local" && <div className="player-tabs">{match.players.map((player, index) => <button key={player.id} className={`player-tab ${index === match.activeSeat ? "active" : ""}`} onClick={() => { stopVoice(); setVoiceStatus(null); setSelected([]); setSentence(""); setFeedback(null); setFeedbackSubmissionId(null); setPendingReview(null); setSentenceCheckMode("auto"); setPlayerSelectionRevision((revision) => revision + 1); setMatch({ ...match, activeSeat: index }); }}>{player.name} · {player.bingo.bingos} Bingo</button>)}</div>}
     <div className="game-grid"><section className="panel workspace"><div className="workspace-head"><div><div className="eyebrow">Your word shelf</div><h3>Choose your words</h3><div className="subtle">Choose words and use them in a complete English sentence to light the matching squares. Press and hold to reveal a meaning; double-click to view a hidden picture.</div><div className="bingo-speed-tip"><span aria-hidden="true">⚡</span><p>Want to get Bingo faster? Use as many selected words as you can in one correct sentence to clear more words from your shelf and light multiple squares at once.</p></div></div><span className="pill">{selected.length}/{selectionLimit} selected</span></div>
@@ -827,6 +983,7 @@ export default function Home() {
 function Header() { return <header className="topbar"><a className="brand" href="/" aria-label="Wordcraft Classroom home"><span className="brand-logo-frame"><img className="brand-logo" src="/wordcraft-logo-transparent.png" alt="Wordcraft Classroom" /></span></a><div className="topbar-tools"><span className="pill">For teachers &amp; active students</span><nav className="language-switch" aria-label="Language switch"><span aria-current="page">English</span><a href="/zh">中文</a></nav></div></header>; }
 
 type SetupProps = {
+  studentOnly: boolean;
   mode: MatchMode;
   setMode: (mode: MatchMode) => void;
   names: string[];
@@ -892,7 +1049,7 @@ type SetupProps = {
   illustrationBatch: IllustrationBatchState | null;
 };
 
-function Setup({ mode, setMode, names, setNames, learnerLevel, setLearnerLevel, wordFocus, setWordFocus, durationMinutes, setDurationMinutes, languageCheckMode, setLanguageCheckMode, hideImagesUntilClick, onHideImagesUntilClickChange, startMatch, studentLink, setStudentLink, studentJoined, studentJoinNotice, onJoinTeacherLink, shareUrl, shareNotice, onCreateStudentLink, onCopyStudentLink, customWords, linkedClassWords, classFolders, activeFolder, selectedLibraryIds, folderNameDraft, setFolderNameDraft, libraryQuery, setLibraryQuery, libraryLevel, setLibraryLevel, libraryTopic, setLibraryTopic, folderNotice, folderFileInputRef, libraryWords, onSelectFolder, onNewFolder, onCreateFolder, onSaveFolder, onDeleteFolder, onToggleLibraryWord, onSelectVisibleWords, onClearVisibleWords, onImportFolder, onExportFolder, studioDraft, setStudioDraft, studioNotice, importInputRef, onImport, onImportFile, onGenerate, onGenerateBatch, onRequestBatchReminder, batchReminderArmed, onDelete, generatingWordId, illustrationBatch }: SetupProps) {
+function Setup({ studentOnly, mode, setMode, names, setNames, learnerLevel, setLearnerLevel, wordFocus, setWordFocus, durationMinutes, setDurationMinutes, languageCheckMode, setLanguageCheckMode, hideImagesUntilClick, onHideImagesUntilClickChange, startMatch, studentLink, setStudentLink, studentJoined, studentJoinNotice, onJoinTeacherLink, shareUrl, shareNotice, onCreateStudentLink, onCopyStudentLink, customWords, linkedClassWords, classFolders, activeFolder, selectedLibraryIds, folderNameDraft, setFolderNameDraft, libraryQuery, setLibraryQuery, libraryLevel, setLibraryLevel, libraryTopic, setLibraryTopic, folderNotice, folderFileInputRef, libraryWords, onSelectFolder, onNewFolder, onCreateFolder, onSaveFolder, onDeleteFolder, onToggleLibraryWord, onSelectVisibleWords, onClearVisibleWords, onImportFolder, onExportFolder, studioDraft, setStudioDraft, studioNotice, importInputRef, onImport, onImportFile, onGenerate, onGenerateBatch, onRequestBatchReminder, batchReminderArmed, onDelete, generatingWordId, illustrationBatch }: SetupProps) {
   const levels = LEVEL_OPTIONS;
   const focuses = FOCUS_OPTIONS;
   const studentMode = mode === "student";
@@ -919,7 +1076,7 @@ function Setup({ mode, setMode, names, setNames, learnerLevel, setLearnerLevel, 
       </section>
     </div>
     <div className="content"><div className={`setup-grid teacher-setup ${studentMode ? "student-setup" : ""}`}><section className="panel setup-card"><div className="eyebrow">Your lesson setup</div><h2>{studentMode ? "Join a teacher's table" : "Make this game fit your class"}</h2><p>{studentMode ? "Paste the link your teacher shared. Your words and level will load on this device." : activeFolder ? `Using the ${activeFolder.name} folder. Change its words below when you are ready.` : "Choose a language level and round length, then save a class folder or use the initial word bank."}</p>
-      <div className="setup-section"><label className="field-label">1 · How will students play?</label><div className="mode-row"><button className={`mode-btn ${mode === "solo" ? "active" : ""}`} onClick={() => setMode("solo")}><strong>Individual</strong><span>One learner or a projected class challenge.</span></button><button className={`mode-btn ${mode === "local" ? "active" : ""}`} onClick={() => setMode("local")}><strong>Teams / pairs</strong><span>Rotate 2–4 groups on one screen.</span></button><button className={`mode-btn ${mode === "student" ? "active" : ""}`} onClick={() => setMode("student")}><strong>Student Table</strong><span>Join your teacher's words with a link.</span></button></div></div>
+      {!studentOnly && <div className="setup-section"><label className="field-label">1 · How will students play?</label><div className="mode-row"><button className={`mode-btn ${mode === "solo" ? "active" : ""}`} onClick={() => setMode("solo")}><strong>Individual</strong><span>One learner or a projected class challenge.</span></button><button className={`mode-btn ${mode === "local" ? "active" : ""}`} onClick={() => setMode("local")}><strong>Teams / pairs</strong><span>Rotate 2–4 groups on one screen.</span></button><button className={`mode-btn ${mode === "student" ? "active" : ""}`} onClick={() => setMode("student")}><strong>Student Table</strong><span>Join your teacher's words with a link.</span></button></div></div>}
       {studentMode ? <div className="student-join-panel"><div className="eyebrow">Student Table</div><h3>Join your teacher's vocabulary</h3><p className="subtle">Paste the classroom link your teacher copied for you. It brings in the same class words, level, round length, and sentence check.</p><div className="student-join-row"><label className="visually-hidden" htmlFor="teacher-classroom-link">Teacher classroom link</label><input id="teacher-classroom-link" className="text-input" value={studentLink} onChange={(event) => setStudentLink(event.target.value)} placeholder="Paste your teacher's classroom link"/><button className="btn btn-mint" disabled={!studentLink.trim()} onClick={onJoinTeacherLink}>Join classroom</button></div>{studentJoinNotice && <p className={`student-join-notice ${studentJoined ? "success" : "error"}`} role="status">{studentJoinNotice}</p>}</div> : <><div className="setup-section"><label className="field-label">2 · Choose the language level</label><div className="choice-grid">{levels.map((level) => <button key={level.id} className={`choice-chip ${learnerLevel === level.id ? "active" : ""}`} onClick={() => setLearnerLevel(level.id)}><b>{level.label}</b><small>{level.note}</small></button>)}</div></div><div className="setup-section round-length-section"><div className="round-length-field"><label className="field-label" htmlFor="round-length">3 · Round length</label><select id="round-length" className="text-input" value={durationMinutes} onChange={(event) => setDurationMinutes(Number(event.target.value))}>{[5,8,12,15].map((minutes) => <option key={minutes} value={minutes}>{minutes} minutes</option>)}</select></div></div><details className="advanced-section"><summary className="advanced-toggle"><span className="advanced-toggle-copy"><b>Advanced options</b><small>{wordFocus === "mixed" ? "Optional topic filter for the initial word bank" : `Initial word bank: ${focusLabel}`}</small></span><span className="advanced-chevron" aria-hidden="true">⌄</span></summary><div className="advanced-options"><label className="field-label" htmlFor="vocabulary-focus">Topic</label><select id="vocabulary-focus" className="text-input" value={wordFocus} onChange={(event) => setWordFocus(event.target.value as WordFocus)}>{focuses.map((focus) => <option key={focus.id} value={focus.id}>{focus.label}</option>)}</select><p className="advanced-caption">Use this only when you want to narrow the initial Wordcraft word bank by topic. Saved class folders use the words you select below.</p></div></details></>}
       <section className="setup-section image-visibility-section" aria-labelledby="image-visibility-title"><div className="field-label" id="image-visibility-title">Optional · Word pictures</div><label className="image-visibility-choice"><input type="checkbox" checked={hideImagesUntilClick} onChange={(event) => onHideImagesUntilClickChange(event.target.checked)} /><span><b>Hide pictures during play</b><small>Double-click a word card to view its picture.</small></span><span className="image-visibility-icon" aria-hidden="true">▧</span></label></section>
       <fieldset className="setup-section language-check-section"><legend className="field-label">{studentMode ? "2" : "4"} · What should this round focus on?</legend><div className="language-check-grid"><button type="button" className={`language-check-card fast ${languageCheckMode === "fast" ? "active" : ""}`} aria-pressed={languageCheckMode === "fast"} onClick={() => setLanguageCheckMode("fast")}><span className="check-card-top"><span className="check-card-icon" aria-hidden="true">⚡</span><span><small>Fast Check</small><strong>Familiarize Word Meaning</strong></span><em>Instant</em></span><span className="check-card-focus">Recognize the word meaning and use it in a simple sentence pattern.</span><span className="check-card-fact good"><b>Advantage</b> Very fast feedback and smoother gameplay.</span><span className="check-card-fact tradeoff"><b>Drawback</b> Checks basic structure and target words, not deep grammar or natural word use.</span></button><button type="button" className={`language-check-card ai ${languageCheckMode === "ai" ? "active" : ""}`} aria-pressed={languageCheckMode === "ai"} onClick={() => setLanguageCheckMode("ai")}><span className="check-card-top"><span className="check-card-icon" aria-hidden="true">✦</span><span><small>AI Language Check</small><strong>Grammar &amp; Word Use</strong></span><em>About 25 seconds</em></span><span className="check-card-focus">Use the word correctly in context and build grammatically correct sentences.</span><span className="check-card-fact good"><b>Advantage</b> Checks grammar, meaning, and natural word use with detailed feedback.</span><span className="check-card-fact tradeoff"><b>Drawback</b> Takes longer while AI analyzes the whole sentence.</span></button></div></fieldset>
@@ -1009,6 +1166,9 @@ type IllustrationStudioProps = {
 
 function IllustrationStudio({ customWords, studioDraft, setStudioDraft, studioNotice, importInputRef, onImport, onImportFile, onGenerate, onGenerateBatch, onRequestBatchReminder, batchReminderArmed, onDelete, generatingWordId, illustrationBatch }: IllustrationStudioProps) {
   const [selectedWordIds, setSelectedWordIds] = useState<string[]>([]);
+  // Keep load failures in memory only. A temporary network error must never
+  // overwrite the saved image or mark a replacement image as broken.
+  const [failedImages, setFailedImages] = useState<Record<string, string>>({});
   const [batchClock, setBatchClock] = useState(() => Date.now());
   const selectedWords = customWords.filter((word) => selectedWordIds.includes(word.id));
   const allWordsSelected = customWords.length > 0 && selectedWords.length === customWords.length;
@@ -1026,12 +1186,13 @@ function IllustrationStudio({ customWords, studioDraft, setStudioDraft, studioNo
     return () => window.clearInterval(timer);
   }, [Boolean(illustrationBatch)]);
 
-  const missingCount = customWords.filter((word) => !isGeneratedIllustration(word.image)).length;
+  const missingWords = customWords.filter((word) => !isGeneratedIllustration(word.image) || failedImages[word.id] === word.image);
+  const missingCount = missingWords.length;
   const progressPercent = illustrationBatch ? Math.round((illustrationBatch.processed / illustrationBatch.total) * 100) : 0;
   const activeWords = illustrationBatch?.active.map((id) => customWords.find((word) => word.id === id)?.word).filter(Boolean) || [];
 
   return <section className="panel illustration-studio">
-    <div className="studio-heading"><div><div className="eyebrow">Teacher word studio · 词汇插画工作室</div><h2>Bring your own vocabulary to life</h2><p className="subtle">Add your words, then make the whole set ready in one pass. Your set stays on this device.</p></div><div className="studio-count-wrap"><span className="studio-count">{customWords.length}<small>your words</small></span><div className="batch-action"><button className="btn btn-primary batch-button" disabled={!missingCount || illustrationBatch !== null || generatingWordId !== null} onClick={() => onGenerateBatch()}>{illustrationBatch ? `${illustrationBatch.processed}/${illustrationBatch.total} processed` : "Generate all missing art"}</button><small className="batch-estimate-hint">{illustrationBatch ? "Live estimate shown below" : missingCount ? `Estimated ${formatBatchEstimate(missingCount)} · up to ${Math.min(ILLUSTRATION_BATCH_CONCURRENCY, missingCount)} at once` : "All imported words are illustrated"}</small></div></div></div>
+    <div className="studio-heading"><div><div className="eyebrow">Teacher word studio · 词汇插画工作室</div><h2>Bring your own vocabulary to life</h2><p className="subtle">Add your words, then make the whole set ready in one pass. Your set stays on this device.</p></div><div className="studio-count-wrap"><span className="studio-count">{customWords.length}<small>your words</small></span><div className="batch-action"><button className="btn btn-primary batch-button" disabled={!missingCount || illustrationBatch !== null || generatingWordId !== null} onClick={() => onGenerateBatch(missingWords.map((word) => word.id))}>{illustrationBatch ? `${illustrationBatch.processed}/${illustrationBatch.total} processed` : "Generate missing or unavailable art"}</button><small className="batch-estimate-hint">{illustrationBatch ? "Live estimate shown below" : missingCount ? `Estimated ${formatBatchEstimate(missingCount)} · up to ${Math.min(ILLUSTRATION_BATCH_CONCURRENCY, missingCount)} at once` : "All imported words are illustrated"}</small></div></div></div>
     {illustrationBatch && <div className="batch-progress-panel" aria-live="polite" aria-label="Illustration batch progress">
       <div className="batch-progress-header"><div><b>Batch drawing in progress</b><small>Each image can take up to 1 minute. Three images can render at once, and results save as they arrive.</small></div><div className="batch-progress-score"><strong>{progressPercent}%</strong><span>{illustrationBatch.completed} ready{illustrationBatch.failed.length ? ` · ${illustrationBatch.failed.length} failed` : ""}</span></div></div>
       <div className="batch-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={illustrationBatch.total} aria-valuenow={illustrationBatch.processed} aria-label={`${illustrationBatch.processed} of ${illustrationBatch.total} illustrations processed`}><span style={{ width: `${progressPercent}%` }} /></div>
@@ -1044,7 +1205,7 @@ function IllustrationStudio({ customWords, studioDraft, setStudioDraft, studioNo
         <div className="import-drop"><div className="import-icon">＋</div><div><b>Upload a vocabulary file</b><small>CSV / TXT / JSON · optional meaning/translation · one word per line also works</small></div><input ref={importInputRef} className="visually-hidden" type="file" accept=".csv,.txt,.json,text/csv,text/plain,application/json" onChange={(event) => { onImportFile(event.target.files?.[0]); event.currentTarget.value = ""; }} /><button className="btn btn-ghost" onClick={() => importInputRef.current?.click()}>Choose file</button></div>
         <div className="paste-row"><textarea className="studio-textarea" value={studioDraft} onChange={(event) => setStudioDraft(event.target.value)} placeholder={"Or paste words here…\ncompass, direction finder, L1\ncurious, interested in learning, L2"} /><button className="btn btn-primary" disabled={!studioDraft.trim()} onClick={() => onImport(studioDraft)}>Add words</button></div>
         {studioNotice && <div className="studio-notice" role="status">{studioNotice}</div>}
-        <div className="studio-label studio-label-spaced">Your imported set {customWords.length > 0 && <span>{customWords.filter((word) => isGeneratedIllustration(word.image)).length}/{customWords.length} illustrated</span>}</div>
+        <div className="studio-label studio-label-spaced">Your imported set {customWords.length > 0 && <span>{customWords.length - missingCount}/{customWords.length} illustrated</span>}</div>
         {customWords.length ? <>
           <div className="studio-selection-bar">
             <div className="studio-selection-copy"><span className="studio-selection-mark" aria-hidden="true">✦</span><span><b>{selectedWords.length ? `${selectedWords.length} selected` : "Select words to redraw"}</b><small>Choose several at once; existing pictures will be replaced.</small></span></div>
@@ -1053,7 +1214,7 @@ function IllustrationStudio({ customWords, studioDraft, setStudioDraft, studioNo
               <button className="btn btn-mint studio-redraw-selected" type="button" disabled={!selectedWords.length || isBusy} onClick={() => onGenerateBatch(selectedWords.map((word) => word.id))}>Redraw selected{selectedWords.length ? ` · ${selectedWords.length}` : ""}</button>
             </div>
           </div>
-          <div className="custom-word-list">{customWords.map((word) => { const isGenerated = isGeneratedIllustration(word.image); const active = generatingWordId === word.id || Boolean(illustrationBatch?.active.includes(word.id)); return <div className={`custom-word-row ${selectedWordIds.includes(word.id) ? "is-selected" : ""} ${active ? "is-drawing" : ""}`} key={word.id}><label className="custom-word-select"><input type="checkbox" aria-label={`Select ${word.word} for redraw`} checked={selectedWordIds.includes(word.id)} disabled={isBusy} onChange={(event) => toggleWord(word.id, event.target.checked)} /></label><img src={word.image || PENDING_WORD_IMAGE} alt=""/><div className="custom-word-copy"><b>{word.word}</b><small>{word.chinese || "No meaning provided"} · {word.level}</small></div><span className={`art-status ${isGenerated ? "ready" : "waiting"}`}>{active ? "Drawing…" : isGenerated ? "Illustrated" : "Needs art"}</span><button className="btn btn-mint art-button" disabled={isBusy} onClick={() => onGenerate(word.id)}>{active ? "Drawing…" : isGenerated ? "Redraw" : "Generate art"}</button><button className="delete-word" aria-label={`Delete ${word.word}`} disabled={isBusy} onClick={() => onDelete(word.id)}>Delete</button></div>; })}</div>
+          <div className="custom-word-list">{customWords.map((word) => { const isGenerated = isGeneratedIllustration(word.image); const failed = isGenerated && failedImages[word.id] === word.image; const active = generatingWordId === word.id || Boolean(illustrationBatch?.active.includes(word.id)); return <div className={`custom-word-row ${selectedWordIds.includes(word.id) ? "is-selected" : ""} ${active ? "is-drawing" : ""}`} key={word.id}><label className="custom-word-select"><input type="checkbox" aria-label={`Select ${word.word} for redraw`} checked={selectedWordIds.includes(word.id)} disabled={isBusy} onChange={(event) => toggleWord(word.id, event.target.checked)} /></label><img src={failed ? PENDING_WORD_IMAGE : word.image || PENDING_WORD_IMAGE} alt="" onError={() => { if (isGenerated && !failed) setFailedImages((current) => ({ ...current, [word.id]: word.image })); }}/><div className="custom-word-copy"><b>{word.word}</b><small>{word.chinese || "No meaning provided"} · {word.level}</small>{failed && <button type="button" className="retry-word-image" disabled={isBusy} onClick={() => setFailedImages((current) => { const next = { ...current }; delete next[word.id]; return next; })}>Retry loading image</button>}</div><span className={`art-status ${isGenerated && !failed ? "ready" : "waiting"}`}>{active ? "Drawing…" : failed ? "Image unavailable" : isGenerated ? "Illustrated" : "Needs art"}</span><button className="btn btn-mint art-button" disabled={isBusy} onClick={() => onGenerate(word.id)}>{active ? "Drawing…" : isGenerated ? "Redraw" : "Generate art"}</button><button className="delete-word" aria-label={`Delete ${word.word}`} disabled={isBusy} onClick={() => onDelete(word.id)}>Delete</button></div>; })}</div>
         </> : <div className="studio-empty"><span>✎</span><div><b>Start by adding your words.</b><small>Use CSV, TXT, or JSON, or paste one word per line. Then generate the missing art for the set.</small></div></div>}
       </div>
     </div>

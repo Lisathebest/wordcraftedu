@@ -13,7 +13,9 @@ export interface VocabularyWord {
   chinese: string;
   collocations: [string, string, string];
   image: string;
-  /** Prompt/style version used for the generated image; absent means it needs a redraw after a style change. */
+  /** Original provider URL, used for classroom sharing when available. It may expire. */
+  shareImage?: string;
+  /** Prompt/style version used for the generated image. */
   illustrationVersion?: number;
   pronunciation: string;
   fallbackStructure: string;

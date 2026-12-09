@@ -22,6 +22,11 @@ describe("classroom links", () => {
     expect(readClassroomLink(link)?.customWords[0]).toMatchObject({ id: "cafeteria", image: "/vocab/cafeteria.png" });
   });
 
+  it("shares the provider URL while retaining a local copy", () => {
+    const link = createClassroomLink("https://wordcraft.example", { learnerLevel: "starter", wordFocus: "everyday", durationMinutes: 8, languageCheckMode: "ai", customWords: [{ ...word, image: "data:image/png;base64,abc", shareImage: "https://example.com/temporary.png" }] });
+    expect(readClassroomLink(link)?.customWords[0].image).toBe("https://example.com/temporary.png");
+  });
+
   it("drops data URIs and rejects malformed or tampered payloads", () => {
     expect(compactSharedWords([{ ...word, image: "data:image/png;base64,secret" }])[0].image).toBe("");
     expect(readClassroomLink("https://wordcraft.example/?classroom=not-json")).toBeNull();

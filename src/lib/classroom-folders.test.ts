@@ -31,10 +31,10 @@ describe("class folders", () => {
     expect(removeClassFolder([first, second], first.id)).toEqual([second]);
   });
 
-  it("marks older generated folder art for a redraw after a prompt version bump", () => {
+  it("preserves older generated folder art after a prompt version bump", () => {
     const folders = normalizeClassFolders([{ id: "class-grade-7", name: "Grade 7", words: [{ ...compass, image: "https://images.example/old.png", illustrationVersion: 2 }] }]);
-    expect(folders[0].words[0].image).toBe("/illustration-studio/pending-word.svg");
-    expect(folders[0].words[0].illustrationVersion).toBeUndefined();
+    expect(folders[0].words[0].image).toBe("https://images.example/old.png");
+    expect(folders[0].words[0].illustrationVersion).toBe(2);
   });
 
   it("preserves a full generated image when a class folder is exported and imported", () => {

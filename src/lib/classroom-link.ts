@@ -9,6 +9,7 @@ export interface SharedVocabularyWord {
   chinese: string;
   level: Level;
   image: string;
+  shareImage?: string;
 }
 
 export interface ClassroomLinkPayload {
@@ -23,21 +24,18 @@ const MAX_LINK_LENGTH = 32_000;
 const MAX_SHARED_WORDS = 80;
 
 /** Keep the share payload small; local and remote artwork is safe, data-URI images stay out of URLs. */
-export function compactSharedWords(words: VocabularyWord[]): SharedVocabularyWord[] {
+export function compactSharedWords(words: (SharedVocabularyWord & { shareImage?: string })[]): SharedVocabularyWord[] {
   return words.slice(0, MAX_SHARED_WORDS).map((word) => ({
     id: word.id,
     word: word.word,
     chinese: word.chinese,
     level: word.level,
-    image: compactImage(word.image),
+    image: compactImage(word.shareImage || word.image),
   }));
 }
 
 export function createClassroomLink(origin: string, payload: ClassroomLinkPayload) {
-  const sharedWords = payload.customWords.slice(0, MAX_SHARED_WORDS).map((word) => ({
-    ...word,
-    image: compactImage(word.image),
-  }));
+  const sharedWords = compactSharedWords(payload.customWords);
   const compact = {
     v: 1,
     l: payload.learnerLevel,

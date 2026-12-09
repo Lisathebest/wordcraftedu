@@ -1,0 +1,25 @@
+.card {
+  width: min(100%, 480px);
+  margin: 24px auto;
+  padding: clamp(24px, 5vw, 40px);
+  border: 1px solid #d9e6dc;
+  border-radius: 24px;
+  background: #fffefa;
+  box-shadow: 0 10px 35px #304c3910;
+}
+.eyebrow { color: #328269; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; font-size: .75rem; }
+.title { color: #263c34; font-size: clamp(1.8rem, 5vw, 2.4rem); line-height: 1.12; margin: .5rem 0; }
+.intro { color: #587067; line-height: 1.5; margin: 0 0 24px; }
+.form { display: grid; gap: 16px; }
+.label { display: grid; gap: 6px; color: #263c34; font-weight: 700; }
+.input { width: 100%; padding: 12px 14px; min-height: 46px; border: 1px solid #c8d8ce; border-radius: 11px; background: #fff; color: #263c34; font: inherit; }
+.input:focus-visible, .button:focus-visible, .switch:focus-visible { outline: 3px solid #65aa8f; outline-offset: 2px; }
+.help { color: #587067; font-size: .85rem; font-weight: 400; }
+.error { padding: 12px; border-radius: 10px; color: #9c3b34; background: #fff0eb; line-height: 1.4; }
+.button { min-height: 46px; border: 0; border-radius: 11px; background: #2d7b60; color: white; padding: 10px 16px; font: inherit; font-weight: 800; cursor: pointer; }
+.button:disabled { opacity: .6; cursor: wait; }
+.switch { border: 0; padding: 4px; background: transparent; color: #286b54; font: inherit; font-weight: 700; text-decoration: underline; cursor: pointer; }
+.footer { margin: 16px 0 0; color: #587067; text-align: center; }
+.account { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid #d9e6dc; border-radius: 14px; padding: 12px 16px; background: #f3f8f3; color: #263c34; }
+.accountInfo { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.accountInfo small { color: #587067; }
