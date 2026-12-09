@@ -13,6 +13,7 @@ import type { EvaluationResult, InputMethod, LanguageCheckMode, Level, MatchMode
 import { MatchBingoBoard } from "@/app/match-bingo-board";
 import { FeedbackPanel } from "@/app/feedback-panel";
 import { WordImagePreview } from "@/app/word-image-preview";
+import { WordCardImage } from "@/app/word-card-image";
 
 type Phase = "setup" | "playing" | "finished";
 type SentenceCheckMode = "auto" | "table";
@@ -802,7 +803,7 @@ export default function Home() {
           onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); toggle(); } }}
           onPointerDown={(event) => startDefinitionHold(event, id)} onPointerUp={endDefinitionHold} onPointerCancel={endDefinitionHold} onPointerLeave={endDefinitionHold} onContextMenu={(event) => event.preventDefault()}>
           <button className="speak" title={`Hear ${item.word}`} onClick={(event) => { event.stopPropagation(); speak(item.word); }} onDoubleClick={(event) => event.stopPropagation()}>🔊</button>
-          {hideImagesUntilClick ? <span className="word-image-hidden" aria-hidden="true">▧</span> : <img src={item.image} alt=""/>}
+          {hideImagesUntilClick ? <span className="word-image-hidden" aria-hidden="true">▧</span> : <WordCardImage src={item.image} />}
           <b>{item.word}</b>
           <small className={`word-definition ${definitionRevealed ? "revealed" : "hidden"}`}>{definitionRevealed ? `${item.chinese} · ${item.level}` : "Press and hold to reveal"}</small>
           <span className="familiarity" aria-label={`${familiarity} familiarity`}>{[0,1,2,3,4].map((dot) => <i key={dot} className={dot < Math.min(5, familiarity) ? "on" : ""} />)}</span>
