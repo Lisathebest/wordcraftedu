@@ -96,7 +96,41 @@ export async function migrateStudioImages(
   return { data: { words, folders }, unresolved };
 }
 
+// Remember each completed upload before continuing with the next batch. A large
+// library can then resume after a quota limit, network failure, or page reload
+// without uploading the same images again. The cache is scoped to the teacher
+// and contains only content hashes and Blob URLs, never the image data itself.
+const pendingImageUploads = new Map<string, Promise<string>>();
+const MIGRATION_CACHE_PREFIX = "wordcraft.image-migration.v1.";
+
+async function migrationCacheKey(image: string, userId: string): Promise<string> {
+  if (!globalThis.crypto?.subtle) throw new Error("This browser cannot safely track image import progress. Your original library remains on this device.");
+  const bytes = new TextEncoder().encode(`${userId}\n${image}`);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+  return MIGRATION_CACHE_PREFIX + Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
 export async function uploadStudioImage(image: string, expectedUserId: string): Promise<string> {
+  const key = await migrationCacheKey(image, expectedUserId);
+  let cached: string | null;
+  try {
+    cached = window.localStorage.getItem(key);
+    // Verify local storage is writable before spending quota on an upload.
+    // This deliberately does not replace a previously completed migration.
+    if (!cached || !isPersistentBlob(cached)) window.localStorage.setItem(key, "pending");
+  } catch {
+    throw new Error("This browser cannot save image import progress. Your original library remains on this device.");
+  }
+  if (cached && isPersistentBlob(cached)) return cached;
+  const pending = pendingImageUploads.get(key);
+  if (pending) return pending;
+  const task = uploadAndRememberStudioImage(image, expectedUserId, key);
+  pendingImageUploads.set(key, task);
+  try { return await task; }
+  finally { if (pendingImageUploads.get(key) === task) pendingImageUploads.delete(key); }
+}
+
+async function uploadAndRememberStudioImage(image: string, expectedUserId: string, key: string): Promise<string> {
   const response = await fetch("/api/migrate-illustration", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -104,5 +138,8 @@ export async function uploadStudioImage(image: string, expectedUserId: string): 
   });
   const body = await response.json() as { image?: string; message?: string; error?: string };
   if (!response.ok || !body.image) throw new Error(body.message || body.error || "Could not save an image to cloud storage. The original library is still on this device.");
+  if (!isPersistentBlob(body.image)) throw new Error("Image storage returned an invalid address. Your original library remains on this device.");
+  try { window.localStorage.setItem(key, body.image); }
+  catch { throw new Error("An image was uploaded, but this browser could not remember import progress. Your original library remains on this device."); }
   return body.image;
 }

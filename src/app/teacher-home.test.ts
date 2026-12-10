@@ -103,6 +103,69 @@ describe("teacher home", () => {
     expect(screen.getByRole("heading", { name: "Bring your saved words into your account" })).toBeTruthy();
     expect(aData.words[0].word).toBe("wordonlyfora");
   });
+
+  it("offers to merge a browser library even when a cloud library already exists", async () => {
+    const legacyWord = { ...aWord, word: "oldword" };
+    const cloudFolder = { id: "shared-folder", name: "Cloud", words: [aWord], createdAt: 1, updatedAt: 1 };
+    const oldFolder = { ...cloudFolder, name: "Old", words: [legacyWord] };
+    const local = { words: [legacyWord], folders: [oldFolder] };
+    const cloud = { words: [aWord], folders: [cloudFolder] };
+    mocks.getUser.mockResolvedValue({ data: { user: teacherA }, error: null });
+    mocks.loadCloud.mockResolvedValue({ data: cloud, revision: 7 });
+    mocks.loadLocal.mockResolvedValue(local);
+    render(createElement(Home));
+    expect(await screen.findByRole("heading", { name: "Bring your saved words into your account" })).toBeTruthy();
+    expect(mocks.saveCloud).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Import saved words" }));
+    await waitFor(() => expect(mocks.saveCloud).toHaveBeenCalled());
+    const [merged, revision, owner] = mocks.saveCloud.mock.calls[0];
+    expect(revision).toBe(7);
+    expect(owner).toBe(teacherA.id);
+    expect(merged.words.map((word: VocabularyWord) => word.word)).toEqual(["wordonlyfora", "oldword"]);
+    expect(merged.words[0].id).not.toBe(merged.words[1].id);
+    expect(merged.folders.map((folder: { name: string }) => folder.name)).toEqual(["Cloud", "Old"]);
+    expect(merged.folders[0].id).not.toBe(merged.folders[1].id);
+    expect(merged.folders[1].words[0].id).toBe(merged.words[1].id);
+    expect(local.words[0].id).toBe(aWord.id);
+  });
+
+  it("keeps the cloud library when the teacher declines the local import", async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: teacherA }, error: null });
+    mocks.loadCloud.mockResolvedValue({ data: bData, revision: 4 });
+    mocks.loadLocal.mockResolvedValue(aData);
+    render(createElement(Home));
+    fireEvent.click(await screen.findByRole("button", { name: "Continue without importing" }));
+    expect((await screen.findAllByText("wordonlyforb")).length).toBeGreaterThan(0);
+    expect(mocks.saveCloud).not.toHaveBeenCalled();
+  });
+
+  it("does not retry an import whose write result is uncertain", async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: teacherA }, error: null });
+    mocks.loadCloud.mockResolvedValue({ data: bData, revision: 4 });
+    mocks.loadLocal.mockResolvedValue(aData);
+    mocks.saveCloud.mockRejectedValue(new Error("Network disconnected"));
+    render(createElement(Home));
+    fireEvent.click(await screen.findByRole("button", { name: "Import saved words" }));
+    expect(await screen.findByText(/Could not confirm whether the import was saved/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Import saved words" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(aData.words[0].word).toBe("wordonlyfora");
+  });
+
+  it("keeps browser words available after import without prompting again on reload", async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: teacherA }, error: null });
+    mocks.loadCloud.mockResolvedValue({ data: null, revision: null });
+    mocks.loadLocal.mockResolvedValue(aData);
+    const first = render(createElement(Home));
+    fireEvent.click(await screen.findByRole("button", { name: "Import saved words" }));
+    await screen.findByRole("button", { name: "Import browser words" });
+    first.unmount();
+    mocks.loadCloud.mockResolvedValue({ data: aData, revision: 2 });
+    render(createElement(Home));
+    expect(await screen.findByRole("button", { name: "Import browser words" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Bring your saved words into your account" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Import browser words" }));
+    expect(await screen.findByText(/Importing again adds another copy/)).toBeTruthy();
+  });
 });
 
 describe("cloud library safety", () => {

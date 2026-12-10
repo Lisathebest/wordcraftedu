@@ -89,6 +89,46 @@ function uniqueVocabularyWords(words: VocabularyWord[]) {
   });
 }
 
+/** Keep both copies when identifiers overlap; folder references follow the imported copy. */
+function mergeLegacyStudio(cloud: StudioData | null, legacy: StudioData): StudioData {
+  if (!cloud) return legacy;
+  const allCloudWords = [...cloud.words, ...cloud.folders.flatMap((folder) => folder.words)];
+  const allLegacyWords = [...legacy.words, ...legacy.folders.flatMap((folder) => folder.words)];
+  const cloudIds = new Set(allCloudWords.map((word) => word.id));
+  const reservedIds = new Set([...allCloudWords, ...allLegacyWords].map((word) => word.id));
+  const remapped = new Map<string, string>();
+  const nextId = (id: string, reserved: Set<string>) => {
+    let suffix = 1;
+    let candidate = `${id.slice(0, 75)}-imported-${suffix}`;
+    while (reserved.has(candidate)) candidate = `${id.slice(0, 75)}-imported-${++suffix}`;
+    reserved.add(candidate);
+    return candidate;
+  };
+  for (const word of allLegacyWords) {
+    if (cloudIds.has(word.id) && !remapped.has(word.id)) remapped.set(word.id, nextId(word.id, reservedIds));
+  }
+  const remapWord = (word: VocabularyWord) => ({ ...word, id: remapped.get(word.id) || word.id });
+  const cloudFolderIds = new Set(cloud.folders.map((folder) => folder.id));
+  const reservedFolders = new Set([...cloud.folders, ...legacy.folders].map((folder) => folder.id));
+  return {
+    words: [...cloud.words, ...legacy.words.map(remapWord)],
+    folders: [...cloud.folders, ...legacy.folders.map((folder) => ({
+      ...folder,
+      id: cloudFolderIds.has(folder.id) ? nextId(folder.id, reservedFolders) : folder.id,
+      words: folder.words.map(remapWord),
+    }))],
+  };
+}
+
+// Remember successful imports per teacher and local snapshot. The browser copy
+// remains intact, and a changed local snapshot will be offered again.
+function legacyImportMarker(data: StudioData, owner: string) {
+  const text = JSON.stringify(data);
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+  return `wordcraft.legacy-imported.${owner}.${text.length}.${hash >>> 0}`;
+}
+
 /** Apply only the image changes from a saved snapshot, preserving newer edits. */
 function migratedImageChanges(before: StudioData, after: StudioData) {
   const previous = [...before.words, ...before.folders.flatMap((folder) => folder.words)];
@@ -267,6 +307,7 @@ function HomeContent({ user, studentOnly, syncStatus, onSyncStatus, onBackupSnap
   const cloudConflict = useRef(false);
   const skipInitialSave = useRef(true);
   const [legacyStudio, setLegacyStudio] = useState<StudioData | null>(null);
+  const [availableLegacyStudio, setAvailableLegacyStudio] = useState<StudioData | null>(null);
   const [migrationBusy, setMigrationBusy] = useState(false);
   const [restoringBackup, setRestoringBackup] = useState(false);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
@@ -380,16 +421,19 @@ function HomeContent({ user, studentOnly, syncStatus, onSyncStatus, onBackupSnap
         const cloud = await loadTeacherStudio(scope);
         if (cancelled) return;
         cloudRevision.current = cloud.revision;
-        if (cloud.data) {
-          restoreStudio(cloud.data);
-          setStorageReady(true);
-        } else {
-          let local: StudioData | null = null;
-          try { local = await loadStudioData(); } catch { /* Existing browser data is never overwritten. */ }
-          if (cancelled) return;
-          if (local && (local.words.length || local.folders.length)) setLegacyStudio(local);
-          else setStorageReady(true);
+        if (cloud.data) restoreStudio(cloud.data);
+        let local: StudioData | null = null;
+        try { local = await loadStudioData(); } catch { /* Existing browser data is never overwritten. */ }
+        if (cancelled) return;
+        let imported = false;
+        if (local) {
+          try { imported = window.localStorage.getItem(legacyImportMarker(local, scope)) === "yes"; } catch { /* Offer the import again when storage is unavailable. */ }
         }
+        if (local && (local.words.length || local.folders.length)) {
+          setAvailableLegacyStudio(local);
+          if (!imported) setLegacyStudio(local);
+          else setStorageReady(true);
+        } else setStorageReady(true);
         const restored = loadMatch((wordId) => vocabularyById[wordId]?.image, scope);
         if (restored?.status === "playing" && restored.remainingSeconds > 0) { setMatch(restored); setPhase("playing"); }
       } catch {
@@ -400,18 +444,38 @@ function HomeContent({ user, studentOnly, syncStatus, onSyncStatus, onBackupSnap
   }, [restoreStudio, scope, studentOnly]);
 
   const importLegacyStudio = async () => {
-    if (!legacyStudio || migrationBusy) return;
+    if (!legacyStudio || migrationBusy || cloudConflict.current) return;
     setMigrationBusy(true);
+    onSyncStatus("saving");
+    let writeStarted = false;
     try {
-      const result = await migrateStudioImages(legacyStudio, (image) => uploadStudioImage(image, scope));
-      cloudRevision.current = await saveTeacherStudio(result.data, null, scope);
+      // No edits can be made in the studio while this prompt is open. Merge
+      // with the latest revision, then use that revision as a write condition.
+      const latest = await loadTeacherStudio(scope);
+      const result = await migrateStudioImages(mergeLegacyStudio(latest.data, legacyStudio), (image) => uploadStudioImage(image, scope));
+      writeStarted = true;
+      const revision = await saveTeacherStudio(result.data, latest.revision, scope);
+      if (!contentMounted.current) return;
+      cloudRevision.current = revision;
+      try { window.localStorage.setItem(legacyImportMarker(legacyStudio, scope), "yes"); } catch { /* The source is kept; a later prompt may repeat. */ }
+      skipInitialSave.current = true;
+      resetVocabularyWords();
       restoreStudio(result.data);
       setLegacyStudio(null);
       setStorageReady(true);
+      onSyncStatus("idle");
       if (result.unresolved.length) setStorageWarning(`Words imported. ${result.unresolved.length} old image(s) could not be saved: ${result.unresolved.map((word) => word.word).join(", ")}. Their old links and your local copy are preserved; redraw them if needed.`);
     } catch (error) {
-      setStorageWarning(error instanceof Error ? error.message : "Could not import the old library. Your original data is still on this device.");
-    } finally { setMigrationBusy(false); }
+      if (!contentMounted.current) return;
+      if (error instanceof CloudStudioConflict || writeStarted) {
+        cloudConflict.current = true;
+        onSyncStatus("error");
+        setStorageWarning(error instanceof CloudStudioConflict ? "The cloud library changed during import. Reload before trying again; your browser copy is unchanged." : "Could not confirm whether the import was saved. Reload to check before trying again; your browser copy is unchanged.");
+      } else {
+        onSyncStatus("idle");
+        setStorageWarning(error instanceof Error ? error.message : "Could not import the old library. Your original data is still on this device.");
+      }
+    } finally { if (contentMounted.current) setMigrationBusy(false); }
   };
 
   const restoreBackup = async (file: File) => {
@@ -1013,10 +1077,10 @@ function HomeContent({ user, studentOnly, syncStatus, onSyncStatus, onBackupSnap
   };
 
   if (storageLoading) return <main className="app-shell"><p role="status">Loading your saved word library…</p></main>;
-  if (legacyStudio) return <main className="app-shell"><section className="panel legacy-migration"><h2>Bring your saved words into your account</h2><p>This device has {legacyStudio.words.length} imported words and {legacyStudio.folders.length} class folders. Import them into this teacher account, or start with an empty library. Your original data stays on this device.</p>{storageWarning && <p role="alert">{storageWarning}</p>}<div className="legacy-actions"><button className="btn btn-primary" disabled={migrationBusy} onClick={importLegacyStudio}>{migrationBusy ? "Importing…" : "Import saved words"}</button><button className="btn btn-ghost" disabled={migrationBusy} onClick={() => { setLegacyStudio(null); setStorageReady(true); }}>Start empty</button></div></section></main>;
+  if (legacyStudio) return <main className="app-shell"><section className="panel legacy-migration"><h2>Bring your saved words into your account</h2><p>This device has {legacyStudio.words.length} imported words and {legacyStudio.folders.length} class folders. Import them into this teacher account; existing cloud words and folders are kept. Importing again adds another copy. Your original data stays on this device.</p>{storageWarning && <p role="alert">{storageWarning}</p>}<div className="legacy-actions"><button className="btn btn-primary" disabled={migrationBusy || cloudConflict.current} onClick={importLegacyStudio}>{migrationBusy ? "Importing…" : "Import saved words"}</button><button className="btn btn-ghost" disabled={migrationBusy || cloudConflict.current} onClick={() => { setLegacyStudio(null); setStorageReady(true); }}>Continue without importing</button></div></section></main>;
   if (!storageReady && !studentOnly) return <main className="app-shell"><section className="panel legacy-migration"><h2>Your library is unavailable</h2><p role="alert">{storageWarning}</p><button className="btn btn-ghost" onClick={() => window.location.reload()}>Try again</button></section></main>;
   if (restoringBackup) return <main className="app-shell"><p role="status">Checking and restoring your library backup…</p></main>;
-  if (phase === "setup") return <>{!studentOnly && <div className="app-shell library-backup-controls"><button type="button" className="btn btn-ghost" onClick={() => downloadFile("wordcraft-library-backup.json", JSON.stringify({ format: "wordcraft-studio-backup", version: 1, words: customWords, folders: classFolders }, null, 2), "application/json")}>Export library backup</button><button type="button" className="btn btn-ghost" disabled={syncStatus === "saving"} onClick={() => backupInputRef.current?.click()}>Restore library backup</button><input ref={backupInputRef} aria-label="Choose library backup" type="file" accept="application/json,.json" hidden onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; if (file) void restoreBackup(file); }} /></div>}{studentOnly && <div className="app-shell"><button type="button" className="btn btn-ghost" onClick={onTeacherSignIn}>Teacher sign in</button></div>}<Setup studentOnly={studentOnly} mode={mode} setMode={selectMode} names={names} setNames={setNames} learnerLevel={learnerLevel} setLearnerLevel={setLearnerLevel} wordFocus={wordFocus} setWordFocus={setWordFocus} durationMinutes={durationMinutes} setDurationMinutes={setDurationMinutes} languageCheckMode={languageCheckMode} setLanguageCheckMode={setLanguageCheckMode} hideImagesUntilClick={hideImagesUntilClick} onHideImagesUntilClickChange={(hidden) => { setHideImagesUntilClick(hidden); saveHideImagesUntilClick(hidden, scope); }} startMatch={startMatch} studentLink={studentLink} setStudentLink={(value) => { setStudentLink(value); setStudentJoined(false); setStudentJoinNotice(null); }} studentJoined={studentJoined} studentJoinNotice={studentJoinNotice} onJoinTeacherLink={() => applyClassroomLink(studentLink)} shareUrl={shareUrl} shareNotice={shareNotice} onCreateStudentLink={createStudentLink} onCopyStudentLink={copyStudentLink} customWords={customWords} linkedClassWords={linkedClassWords} classFolders={classFolders} activeFolder={activeFolder} selectedLibraryIds={selectedLibraryIds} folderNameDraft={folderNameDraft} setFolderNameDraft={setFolderNameDraft} libraryQuery={libraryQuery} setLibraryQuery={setLibraryQuery} libraryLevel={libraryLevel} setLibraryLevel={setLibraryLevel} libraryTopic={libraryTopic} setLibraryTopic={setLibraryTopic} folderNotice={storageWarning || folderNotice} folderFileInputRef={folderFileInputRef} libraryWords={libraryWords} onSelectFolder={selectClassFolder} onNewFolder={startNewClassFolder} onCreateFolder={createClassFolder} onSaveFolder={saveActiveClassFolder} onDeleteFolder={deleteActiveClassFolder} onToggleLibraryWord={(id) => setSelectedLibraryIds((current) => current.includes(id) ? current.filter((wordId) => wordId !== id) : [...current, id])} onSelectVisibleWords={(ids) => setSelectedLibraryIds((current) => [...new Set([...current, ...ids])])} onClearVisibleWords={(ids) => setSelectedLibraryIds((current) => current.filter((id) => !ids.includes(id)))} onImportFolder={importClassFolder} onExportFolder={exportActiveClassFolder} studioDraft={studioDraft} setStudioDraft={setStudioDraft} studioNotice={storageWarning || studioNotice} importInputRef={importInputRef} onImport={importVocabulary} onImportFile={importFile} onGenerate={generateIllustration} onGenerateBatch={generateIllustrationBatch} onRequestBatchReminder={requestBatchReminder} batchReminderArmed={batchReminderArmed} onDelete={deleteCustomWord} generatingWordId={generatingWordId} illustrationBatch={illustrationBatch} /></>;
+  if (phase === "setup") return <>{!studentOnly && <div className="app-shell library-backup-controls"><button type="button" className="btn btn-ghost" onClick={() => downloadFile("wordcraft-library-backup.json", JSON.stringify({ format: "wordcraft-studio-backup", version: 1, words: customWords, folders: classFolders }, null, 2), "application/json")}>Export library backup</button><button type="button" className="btn btn-ghost" disabled={syncStatus === "saving"} onClick={() => backupInputRef.current?.click()}>Restore library backup</button>{availableLegacyStudio && <button type="button" className="btn btn-ghost" disabled={syncStatus !== "idle"} onClick={() => setLegacyStudio(availableLegacyStudio)}>Import browser words</button>}<input ref={backupInputRef} aria-label="Choose library backup" type="file" accept="application/json,.json" hidden onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; if (file) void restoreBackup(file); }} /></div>}{studentOnly && <div className="app-shell"><button type="button" className="btn btn-ghost" onClick={onTeacherSignIn}>Teacher sign in</button></div>}<Setup studentOnly={studentOnly} mode={mode} setMode={selectMode} names={names} setNames={setNames} learnerLevel={learnerLevel} setLearnerLevel={setLearnerLevel} wordFocus={wordFocus} setWordFocus={setWordFocus} durationMinutes={durationMinutes} setDurationMinutes={setDurationMinutes} languageCheckMode={languageCheckMode} setLanguageCheckMode={setLanguageCheckMode} hideImagesUntilClick={hideImagesUntilClick} onHideImagesUntilClickChange={(hidden) => { setHideImagesUntilClick(hidden); saveHideImagesUntilClick(hidden, scope); }} startMatch={startMatch} studentLink={studentLink} setStudentLink={(value) => { setStudentLink(value); setStudentJoined(false); setStudentJoinNotice(null); }} studentJoined={studentJoined} studentJoinNotice={studentJoinNotice} onJoinTeacherLink={() => applyClassroomLink(studentLink)} shareUrl={shareUrl} shareNotice={shareNotice} onCreateStudentLink={createStudentLink} onCopyStudentLink={copyStudentLink} customWords={customWords} linkedClassWords={linkedClassWords} classFolders={classFolders} activeFolder={activeFolder} selectedLibraryIds={selectedLibraryIds} folderNameDraft={folderNameDraft} setFolderNameDraft={setFolderNameDraft} libraryQuery={libraryQuery} setLibraryQuery={setLibraryQuery} libraryLevel={libraryLevel} setLibraryLevel={setLibraryLevel} libraryTopic={libraryTopic} setLibraryTopic={setLibraryTopic} folderNotice={storageWarning || folderNotice} folderFileInputRef={folderFileInputRef} libraryWords={libraryWords} onSelectFolder={selectClassFolder} onNewFolder={startNewClassFolder} onCreateFolder={createClassFolder} onSaveFolder={saveActiveClassFolder} onDeleteFolder={deleteActiveClassFolder} onToggleLibraryWord={(id) => setSelectedLibraryIds((current) => current.includes(id) ? current.filter((wordId) => wordId !== id) : [...current, id])} onSelectVisibleWords={(ids) => setSelectedLibraryIds((current) => [...new Set([...current, ...ids])])} onClearVisibleWords={(ids) => setSelectedLibraryIds((current) => current.filter((id) => !ids.includes(id)))} onImportFolder={importClassFolder} onExportFolder={exportActiveClassFolder} studioDraft={studioDraft} setStudioDraft={setStudioDraft} studioNotice={storageWarning || studioNotice} importInputRef={importInputRef} onImport={importVocabulary} onImportFile={importFile} onGenerate={generateIllustration} onGenerateBatch={generateIllustrationBatch} onRequestBatchReminder={requestBatchReminder} batchReminderArmed={batchReminderArmed} onDelete={deleteCustomWord} generatingWordId={generatingWordId} illustrationBatch={illustrationBatch} /></>;
   if (phase === "finished" && match) return <Summary match={match} restart={() => { clearMatch(scope); setPhase("setup"); setMatch(null); }} />;
   if (!match || !activePlayer) return null;
 

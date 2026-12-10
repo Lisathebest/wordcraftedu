@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CloudStudioConflict, loadTeacherStudio, migrateStudioImages, saveTeacherStudio } from "@/lib/teacher-cloud";
+import { webcrypto } from "node:crypto";
+import { CloudStudioConflict, loadTeacherStudio, migrateStudioImages, saveTeacherStudio, uploadStudioImage } from "@/lib/teacher-cloud";
 import type { StudioData } from "@/lib/storage";
 import type { VocabularyWord } from "@/types/game";
 
@@ -7,7 +8,7 @@ const image = "data:image/png;base64,aGVsbG8=";
 const word: VocabularyWord = { id: "custom-star", number: 1001, word: "star", chinese: "星星", level: "L1", collocations: ["star", "a star", "the star"], image, pronunciation: "/star/", fallbackStructure: "Star" };
 const legacy: StudioData = { words: [word, { ...word, id: "custom-moon", word: "moon", image: "https://expired.example/image.png" }], folders: [{ id: "class-a", name: "A", words: [word], createdAt: 1, updatedAt: 1 }] };
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); window.localStorage.clear(); });
 
 describe("teacher library migration", () => {
   it("binds a library read to the expected signed-in teacher", async () => {
@@ -34,6 +35,53 @@ describe("teacher library migration", () => {
     await expect(migrateStudioImages(legacy, upload)).rejects.toThrow("Cloud storage unavailable");
     expect(legacy.words[0].image).toBe(image);
     expect(legacy.folders[0].words[0].image).toBe(image);
+  });
+
+  it("resumes a library larger than the daily image quota without reuploading completed images", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    const images = Array.from({ length: 101 }, (_, i) => ({ ...word, id: `word-${i}`, image: `data:image/png;base64,${i}` }));
+    const library: StudioData = { words: images, folders: [] };
+    let day = 1;
+    const received: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, request: RequestInit) => {
+      const { image: uploaded } = JSON.parse(request.body as string) as { image: string };
+      received.push(uploaded);
+      if (day === 1 && received.length > 100) return new Response(JSON.stringify({ message: "Daily limit reached" }), { status: 429 });
+      return new Response(JSON.stringify({ image: `https://xyz.public.blob.vercel-storage.com/${uploaded.split(",")[1]}.png` }), { status: 200 });
+    }));
+    await expect(migrateStudioImages(library, (item) => uploadStudioImage(item, "teacher-a"))).rejects.toThrow("Daily limit reached");
+    expect(received).toHaveLength(101);
+    expect(library.words[0].image).toBe(images[0].image);
+    day = 2;
+    // A reload clears in-memory promises but must preserve completed uploads.
+    vi.resetModules();
+    const reloaded = await import("@/lib/teacher-cloud");
+    const result = await reloaded.migrateStudioImages(library, (item) => reloaded.uploadStudioImage(item, "teacher-a"));
+    expect(received).toHaveLength(102);
+    expect(result.data.words.every((item) => item.image.startsWith("https://xyz.public.blob.vercel-storage.com/"))).toBe(true);
+  });
+
+  it("does not reuse one teacher's cached image for another teacher", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ image: "https://xyz.public.blob.vercel-storage.com/star.png" }), { status: 200 }));
+    // A Response body can be consumed only once.
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({ image: "https://xyz.public.blob.vercel-storage.com/star.png" }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await uploadStudioImage(image, "teacher-a");
+    await uploadStudioImage(image, "teacher-a");
+    await uploadStudioImage(image, "teacher-b");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not upload if the browser cannot save import progress", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("storage full"); });
+    try {
+      await expect(uploadStudioImage(image, "teacher-a")).rejects.toThrow("cannot save image import progress");
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally { write.mockRestore(); }
   });
 
   it("rejects stale writes rather than overwriting another session", async () => {
