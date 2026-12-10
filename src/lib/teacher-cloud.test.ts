@@ -61,6 +61,42 @@ describe("teacher library migration", () => {
     expect(result.data.words.every((item) => item.image.startsWith("https://xyz.public.blob.vercel-storage.com/"))).toBe(true);
   });
 
+  it("recovers an already-uploaded remote image after its source expires, scoped to the teacher", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    const source = "https://temporary.example/previously-available.png";
+    const cloudImage = "https://xyz.public.blob.vercel-storage.com/previous.png";
+    const secondImage = "data:image/png;base64,c2Vjb25k";
+    const remoteWord = { ...word, image: source };
+    const library: StudioData = { words: [remoteWord, remoteWord, remoteWord, { ...word, id: "second", image: secondImage }], folders: [] };
+    const remoteFetch = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["first"], { type: "image/png" }) });
+    vi.stubGlobal("fetch", remoteFetch);
+    let uploads = 0;
+    const upload = vi.fn(async () => {
+      uploads++;
+      if (uploads === 2) throw new Error("Daily limit reached");
+      return cloudImage;
+    });
+    await expect(migrateStudioImages(library, upload, "teacher-a")).rejects.toThrow("Daily limit reached");
+    expect(remoteFetch).toHaveBeenCalledTimes(1);
+    expect(library.words[0].image).toBe(source);
+
+    // Simulate a new page after the original remote URL has expired.
+    vi.resetModules();
+    const reloaded = await import("@/lib/teacher-cloud");
+    remoteFetch.mockRejectedValue(new TypeError("expired"));
+    const retryUpload = vi.fn().mockResolvedValue(cloudImage);
+    const restored = await reloaded.migrateStudioImages(library, retryUpload, "teacher-a");
+    expect(restored.data.words[0].image).toBe(cloudImage);
+    expect(remoteFetch).toHaveBeenCalledTimes(1);
+    expect(retryUpload).toHaveBeenCalledTimes(1);
+
+    // A different teacher must not reuse teacher-a's source mapping.
+    const other = await reloaded.migrateStudioImages(library, retryUpload, "teacher-b");
+    expect(remoteFetch).toHaveBeenCalledTimes(2);
+    expect(other.data.words[0].image).toBe(source);
+    expect(other.unresolved.some((item) => item.id === remoteWord.id)).toBe(true);
+  });
+
   it("does not reuse one teacher's cached image for another teacher", async () => {
     vi.stubGlobal("crypto", webcrypto);
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ image: "https://xyz.public.blob.vercel-storage.com/star.png" }), { status: 200 }));

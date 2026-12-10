@@ -260,7 +260,7 @@ export default function Home() {
   const incomingClass = typeof window !== "undefined" && new URLSearchParams(window.location.search).has("classroom");
   if (checking && !incomingClass) return <main className="app-shell"><p role="status">Loading your account…</p></main>;
   if (!user && !studentOnly && !incomingClass) return <main className="app-shell"><TeacherAuth onSignedIn={(signedInUser) => { authEpoch.current += 1; setUser(signedInUser); setChecking(false); }} /><div className="student-access"><button type="button" className="btn btn-ghost" onClick={() => setStudentOnly(true)}>Join as a student</button></div></main>;
-  return <>{user && <div className="app-shell"><TeacherAccount user={user} saving={syncStatus === "saving"} beforeSignOut={() => syncStatus !== "error" || window.confirm("Some changes may not be saved. Sign out anyway?")} onSignOut={() => { authEpoch.current += 1; setUser(null); setStudentOnly(false); setSyncStatus("idle"); }} />{syncStatus !== "idle" && <div className="cloud-save-status" role="status"><p>{syncStatus === "saving" ? "Saving your word library…" : "Some changes could not be saved. Download a backup before reloading or signing out."}</p>{syncStatus === "error" && backupSnapshot?.owner === user.id && <button type="button" className="btn btn-mint" onClick={() => downloadFile("wordcraft-library-backup.json", JSON.stringify({ format: "wordcraft-studio-backup", version: 1, words: backupSnapshot.data.words, folders: backupSnapshot.data.folders }, null, 2), "application/json")}>Download library backup</button>}</div>}</div>}<HomeContent key={user?.id || "student"} user={user} studentOnly={!user} syncStatus={syncStatus} onSyncStatus={setSyncStatus} onBackupSnapshot={setBackupSnapshot} onTeacherSignIn={() => setStudentOnly(false)} /></>;
+  return <>{user && <div className="app-shell account-shell"><TeacherAccount user={user} saving={syncStatus === "saving"} beforeSignOut={() => syncStatus !== "error" || window.confirm("Some changes may not be saved. Sign out anyway?")} onSignOut={() => { authEpoch.current += 1; setUser(null); setStudentOnly(false); setSyncStatus("idle"); }} />{syncStatus !== "idle" && <div className="cloud-save-status" role="status"><p>{syncStatus === "saving" ? "Saving your word library…" : "Some changes could not be saved. Download a backup before reloading or signing out."}</p>{syncStatus === "error" && backupSnapshot?.owner === user.id && <button type="button" className="btn btn-mint" onClick={() => downloadFile("wordcraft-library-backup.json", JSON.stringify({ format: "wordcraft-studio-backup", version: 1, words: backupSnapshot.data.words, folders: backupSnapshot.data.folders }, null, 2), "application/json")}>Download library backup</button>}</div>}</div>}<HomeContent key={user?.id || "student"} user={user} studentOnly={!user} syncStatus={syncStatus} onSyncStatus={setSyncStatus} onBackupSnapshot={setBackupSnapshot} onTeacherSignIn={() => setStudentOnly(false)} /></>;
 }
 
 function HomeContent({ user, studentOnly, syncStatus, onSyncStatus, onBackupSnapshot, onTeacherSignIn }: { user: User | null; studentOnly: boolean; syncStatus: "idle" | "saving" | "error"; onSyncStatus: (status: "idle" | "saving" | "error") => void; onBackupSnapshot: (snapshot: { owner: string; data: StudioData }) => void; onTeacherSignIn: () => void }) {
@@ -452,7 +452,7 @@ function HomeContent({ user, studentOnly, syncStatus, onSyncStatus, onBackupSnap
       // No edits can be made in the studio while this prompt is open. Merge
       // with the latest revision, then use that revision as a write condition.
       const latest = await loadTeacherStudio(scope);
-      const result = await migrateStudioImages(mergeLegacyStudio(latest.data, legacyStudio), (image) => uploadStudioImage(image, scope));
+      const result = await migrateStudioImages(mergeLegacyStudio(latest.data, legacyStudio), (image) => uploadStudioImage(image, scope), scope);
       writeStarted = true;
       const revision = await saveTeacherStudio(result.data, latest.revision, scope);
       if (!contentMounted.current) return;
@@ -499,7 +499,7 @@ function HomeContent({ user, studentOnly, syncStatus, onSyncStatus, onBackupSnap
         onSyncStatus(previousStatus);
         return;
       }
-      const migrated = await migrateStudioImages(data, (image) => uploadStudioImage(image, scope));
+      const migrated = await migrateStudioImages(data, (image) => uploadStudioImage(image, scope), scope);
       writeStarted = true;
       const savedRevision = await saveTeacherStudio(migrated.data, latest.revision, scope);
       if (!contentMounted.current) return;
@@ -537,7 +537,7 @@ function HomeContent({ user, studentOnly, syncStatus, onSyncStatus, onBackupSnap
     cloudSaveQueue.current = cloudSaveQueue.current.catch(() => {}).then(async () => {
       if (cloudConflict.current) { if (contentMounted.current) onSyncStatus("error"); return; }
       try {
-        const migrated = await migrateStudioImages(snapshot, (image) => uploadStudioImage(image, scope));
+        const migrated = await migrateStudioImages(snapshot, (image) => uploadStudioImage(image, scope), scope);
         cloudRevision.current = await saveTeacherStudio(migrated.data, cloudRevision.current, scope);
         if (contentMounted.current && revision === storageSaveRevision.current) {
           const changes = migratedImageChanges(snapshot, migrated.data);

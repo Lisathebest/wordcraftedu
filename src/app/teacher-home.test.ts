@@ -266,7 +266,7 @@ describe("cloud library safety", () => {
     fireEvent.change(screen.getByLabelText("Choose library backup"), { target: { files: [backup] } });
     await waitFor(() => expect(mocks.saveCloud).toHaveBeenCalledWith(data, 5, teacherA.id));
     expect(confirm).toHaveBeenCalled();
-    expect(mocks.migrateImages).toHaveBeenCalledWith(data, expect.any(Function));
+    expect(mocks.migrateImages).toHaveBeenCalledWith(data, expect.any(Function), "a");
     expect((await screen.findAllByText("wordonlyfora")).length).toBeGreaterThan(0);
     confirm.mockRestore();
   });

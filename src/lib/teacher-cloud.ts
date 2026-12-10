@@ -48,6 +48,7 @@ function isPersistentBlob(image: string) {
 export async function migrateStudioImages(
   data: StudioData,
   upload: (dataUrl: string) => Promise<string>,
+  expectedUserId?: string,
 ): Promise<{ data: StudioData; unresolved: { id: string; word: string }[] }> {
   const imageUploads = new Map<string, Promise<string | null>>();
   const unresolved: { id: string; word: string }[] = [];
@@ -62,6 +63,11 @@ export async function migrateStudioImages(
       task = (async () => {
         let dataUrl = image;
         if (!image.startsWith("data:image/")) {
+          // The remote source might expire after an earlier successful upload
+          // but before the whole library can be committed. Check the source's
+          // teacher-scoped cache before trying that URL again.
+          const sourceCache = expectedUserId ? await prepareMigrationCache(image, expectedUserId) : null;
+          if (sourceCache?.cached) return sourceCache.cached;
           if (unavailableRemoteImages.has(image)) return null;
           let response: Response;
           try { response = await fetch(image, { mode: "cors", signal: AbortSignal.timeout(15000) }); }
@@ -78,6 +84,9 @@ export async function migrateStudioImages(
             reader.onerror = () => reject(new Error("Could not read image."));
             reader.readAsDataURL(blob);
           });
+          const saved = await upload(dataUrl);
+          if (sourceCache) rememberMigration(sourceCache.key, saved);
+          return saved;
         }
         return upload(dataUrl);
       })();
@@ -110,7 +119,7 @@ async function migrationCacheKey(image: string, userId: string): Promise<string>
   return MIGRATION_CACHE_PREFIX + Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
 }
 
-export async function uploadStudioImage(image: string, expectedUserId: string): Promise<string> {
+async function prepareMigrationCache(image: string, expectedUserId: string): Promise<{ key: string; cached: string | null }> {
   const key = await migrationCacheKey(image, expectedUserId);
   let cached: string | null;
   try {
@@ -121,7 +130,18 @@ export async function uploadStudioImage(image: string, expectedUserId: string): 
   } catch {
     throw new Error("This browser cannot save image import progress. Your original library remains on this device.");
   }
-  if (cached && isPersistentBlob(cached)) return cached;
+  return { key, cached: cached && isPersistentBlob(cached) ? cached : null };
+}
+
+function rememberMigration(key: string, url: string) {
+  if (!isPersistentBlob(url)) throw new Error("Image storage returned an invalid address. Your original library remains on this device.");
+  try { window.localStorage.setItem(key, url); }
+  catch { throw new Error("An image was uploaded, but this browser could not remember import progress. Your original library remains on this device."); }
+}
+
+export async function uploadStudioImage(image: string, expectedUserId: string): Promise<string> {
+  const { key, cached } = await prepareMigrationCache(image, expectedUserId);
+  if (cached) return cached;
   const pending = pendingImageUploads.get(key);
   if (pending) return pending;
   const task = uploadAndRememberStudioImage(image, expectedUserId, key);
@@ -138,8 +158,6 @@ async function uploadAndRememberStudioImage(image: string, expectedUserId: strin
   });
   const body = await response.json() as { image?: string; message?: string; error?: string };
   if (!response.ok || !body.image) throw new Error(body.message || body.error || "Could not save an image to cloud storage. The original library is still on this device.");
-  if (!isPersistentBlob(body.image)) throw new Error("Image storage returned an invalid address. Your original library remains on this device.");
-  try { window.localStorage.setItem(key, body.image); }
-  catch { throw new Error("An image was uploaded, but this browser could not remember import progress. Your original library remains on this device."); }
+  rememberMigration(key, body.image);
   return body.image;
 }

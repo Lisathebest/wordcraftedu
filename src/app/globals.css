@@ -6,6 +6,7 @@ body { margin:0; color:var(--ink); background:radial-gradient(circle at 10% 0%,#
 button, input, textarea { font:inherit; }
 button { cursor:pointer; }
 .app-shell { min-height:100vh; padding:28px clamp(18px,4vw,64px) 56px; }
+.account-shell { min-height:0; padding-bottom:0; }
 .topbar { max-width:1320px; margin:0 auto 30px; display:flex; justify-content:space-between; align-items:center; gap:18px; }
 .topbar-tools { display:flex; align-items:center; gap:10px; }
 .language-switch { display:flex; align-items:center; padding:4px; border:1px solid #cfded4; border-radius:999px; background:#ffffffa8; }
