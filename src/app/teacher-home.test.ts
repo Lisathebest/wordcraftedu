@@ -40,7 +40,22 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+async function openLibraryBackup() {
+  fireEvent.click(await screen.findByText("Library backup", { selector: "summary" }));
+}
+
 describe("teacher home", () => {
+  it("keeps backup actions inside a compact, expandable control", async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: teacherA }, error: null });
+    render(createElement(Home));
+    const toggle = await screen.findByText("Library backup", { selector: "summary" });
+    expect(toggle.closest("details")?.open).toBe(false);
+    fireEvent.click(toggle);
+    expect(toggle.closest("details")?.open).toBe(true);
+    expect(screen.getByRole("button", { name: "Export library backup" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Restore library backup" })).toBeTruthy();
+  });
+
   it("opens the teacher's cloud library after email login", async () => {
     mocks.signIn.mockResolvedValue({ data: { user: teacherA, session: { user: teacherA } }, error: null });
     mocks.loadCloud.mockResolvedValue({ data: aData, revision: 1 });
@@ -157,10 +172,12 @@ describe("teacher home", () => {
     mocks.loadLocal.mockResolvedValue(aData);
     const first = render(createElement(Home));
     fireEvent.click(await screen.findByRole("button", { name: "Import saved words" }));
+    await openLibraryBackup();
     await screen.findByRole("button", { name: "Import browser words" });
     first.unmount();
     mocks.loadCloud.mockResolvedValue({ data: aData, revision: 2 });
     render(createElement(Home));
+    await openLibraryBackup();
     expect(await screen.findByRole("button", { name: "Import browser words" })).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "Bring your saved words into your account" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Import browser words" }));
@@ -262,6 +279,7 @@ describe("cloud library safety", () => {
     const backup = new File([JSON.stringify({ format: "wordcraft-studio-backup", version: 1, ...data })], "backup.json", { type: "application/json" });
     render(createElement(Home));
     await screen.findByText(teacherA.email);
+    await openLibraryBackup();
     await screen.findByRole("button", { name: "Restore library backup" });
     fireEvent.change(screen.getByLabelText("Choose library backup"), { target: { files: [backup] } });
     await waitFor(() => expect(mocks.saveCloud).toHaveBeenCalledWith(data, 5, teacherA.id));
@@ -276,6 +294,7 @@ describe("cloud library safety", () => {
     mocks.loadCloud.mockResolvedValueOnce({ data: bData, revision: 1 }).mockResolvedValue({ data: bData, revision: 2 });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     render(createElement(Home));
+    await openLibraryBackup();
     await screen.findByRole("button", { name: "Restore library backup" });
     const input = screen.getByLabelText("Choose library backup");
     fireEvent.change(input, { target: { files: [new File(['{"format":"wordcraft-studio-backup","version":1,"words":[{}],"folders":[]}'], "invalid.json")] } });
@@ -294,6 +313,7 @@ describe("cloud library safety", () => {
     mocks.loadCloud.mockResolvedValue({ data: bData, revision: 1 });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     render(createElement(Home));
+    await openLibraryBackup();
     await screen.findByRole("button", { name: "Restore library backup" });
     fireEvent.change(screen.getByLabelText("Choose library backup"), { target: { files: [new File([JSON.stringify({ format: "wordcraft-studio-backup", version: 1, ...aData })], "backup.json")] } });
     await waitFor(() => expect(confirm).toHaveBeenCalled());
@@ -310,6 +330,7 @@ describe("cloud library safety", () => {
     mocks.saveCloud.mockRejectedValue(new CloudStudioConflict());
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     render(createElement(Home));
+    await openLibraryBackup();
     await screen.findByRole("button", { name: "Restore library backup" });
     fireEvent.change(screen.getByLabelText("Choose library backup"), { target: { files: [new File([JSON.stringify({ format: "wordcraft-studio-backup", version: 1, ...aData })], "backup.json")] } });
     await screen.findAllByText(/The cloud library changed elsewhere/);
@@ -324,6 +345,7 @@ describe("cloud library safety", () => {
     mocks.saveCloud.mockRejectedValue(new Error("Network disconnected"));
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     render(createElement(Home));
+    await openLibraryBackup();
     await screen.findByRole("button", { name: "Restore library backup" });
     fireEvent.change(screen.getByLabelText("Choose library backup"), { target: { files: [new File([JSON.stringify({ format: "wordcraft-studio-backup", version: 1, ...aData })], "backup.json")] } });
     await screen.findAllByText(/Could not confirm whether the cloud library was replaced/);

@@ -460,4 +460,13 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 .cloud-save-status { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0; padding: 12px 16px; border: 1px solid #d8c595; border-radius: 14px; background: #fff9e9; color: #705b25; }
 .cloud-save-status p { margin: 0; }
 
-.library-backup-controls { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+/* Backups are optional; keep their controls compact and out of the main flow. */
+.library-backup-shell { padding: 8px clamp(18px,4vw,64px) 0; }
+.library-backup { max-width: 1320px; margin: 0 auto; color: var(--ink); }
+.library-backup summary { display: inline-flex; align-items: center; min-height: 44px; padding: 7px 13px; border: 1px solid #cfded4; border-radius: 12px; background: #ffffffa8; color: #355d4d; font-weight: 700; cursor: pointer; }
+.library-backup summary::after { content: "⌄"; margin-left: 8px; }
+.library-backup summary:focus-visible { outline: 3px solid #e5b946; outline-offset: 3px; }
+.library-backup p { max-width: 580px; margin: 10px 0 0; color: var(--muted); font-size: 14px; }
+.library-backup-controls { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+.library-backup-controls .btn { min-height: 44px; }
+@media (max-width:850px) { .library-backup-shell { padding-left: 14px; padding-right: 14px; } }
