@@ -12,9 +12,10 @@ describe("illustration prompt", () => {
     expect(prompt).toContain("never replace it with an unrelated animal");
     expect(prompt).toContain("do not add animal anatomy");
     expect(prompt).toContain("fixed Wordcraft house style");
-    expect(prompt).toContain("Face rule: when the subject can show a face, the face is required");
-    expect(prompt).toContain("two solid black bean-shaped dot eyes");
-    expect(prompt).toContain("simple cheerful flat color fills");
+    expect(prompt).toContain("cute vintage watercolor and colored-pencil");
+    expect(prompt).toContain("thin, slightly irregular dark-brown or soft-charcoal pencil contours");
+    expect(prompt).toContain("at most one small face on the entire object");
+    expect(prompt).toContain("a side profile shows only one visible eye");
     expect(prompt).toContain("Do not make a realistic child");
     expect(prompt).not.toContain("Create a single vocabulary flashcard illustration");
   });

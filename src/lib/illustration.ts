@@ -1,6 +1,6 @@
 export const PENDING_WORD_IMAGE = "/illustration-studio/pending-word.svg";
 // Track which prompt produced an image while preserving older artwork.
-export const ILLUSTRATION_STYLE_VERSION = 4;
+export const ILLUSTRATION_STYLE_VERSION = 5;
 
 /** True only for an illustration created by the studio, not a vocabulary placeholder. */
 export function isGeneratedIllustration(image: string) {
