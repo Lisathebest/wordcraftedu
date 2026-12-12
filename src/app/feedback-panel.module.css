@@ -84,8 +84,22 @@
 
 .panel[open] .toggle::before { content: "−"; }
 .content { padding: 17px; }
-.frame { overflow: hidden; border: 1px solid #dbe4de; border-radius: 17px; background: #fff; }
-.frame iframe { display: block; width: 100%; height: 100%; min-height: 650px; border: 0; background: #fff; }
+.form { max-width: 780px; margin: 0 auto; }
+.label { display: block; margin-bottom: 7px; color: #24342f; font-size: 15px; font-weight: 700; }
+.message,.contact { display: block; width: 100%; box-sizing: border-box; border: 1px solid #bdcec3; border-radius: 12px; background: #fff; color: #24342f; font: inherit; font-size: 16px; line-height: 1.5; }
+.message { min-height: 136px; padding: 12px 14px; resize: vertical; margin-bottom: 17px; }
+.contact { min-height: 44px; padding: 9px 14px; }
+.message::placeholder,.contact::placeholder { color: #66766e; opacity: 1; }
+.message:focus-visible,.contact:focus-visible,.submit:focus-visible { outline: 3px solid #e2b541; outline-offset: 2px; }
+.actions { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 14px; }
+.note { margin: 0; color: #53665e; font-size: 13px; line-height: 1.5; }
+.submit { min-height: 44px; flex: none; padding: 9px 17px; border: 1px solid #286b52; border-radius: 12px; background: #286b52; color: #fff; font: inherit; font-size: 15px; font-weight: 700; cursor: pointer; }
+.submit:hover:enabled { background: #205740; }
+.submit:disabled { opacity: .55; cursor: default; }
+.message:disabled,.contact:disabled { background: #f5f8f5; }
+.success,.error { margin: 14px 0 0; padding: 10px 12px; border-radius: 10px; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.success { background: #e8f4eb; color: #24593c; }
+.error { background: #fff0e8; color: #873a21; }
 
 .summary:focus-visible {
   outline: 3px solid #e2b541;
@@ -100,5 +114,6 @@
   .mark { width: 34px; height: 34px; font-size: 18px; }
   .toggle { width: 24px; height: 24px; }
   .content { padding: 10px; }
-  .frame,.frame iframe { border-radius: 13px; }
+  .actions { align-items: stretch; flex-direction: column; gap: 10px; }
+  .submit { width: 100%; }
 }
