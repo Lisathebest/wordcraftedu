@@ -74,7 +74,31 @@ function arrange(words: string[] = sentenceWords) {
 describe("Chinese beginner sentence feedback", () => {
   beforeEach(() => {
     window.localStorage.clear();
+    window.history.replaceState({}, "", "/zh");
+    vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+      matches: false, media: query, onchange: null,
+      addListener: vi.fn(), removeListener: vi.fn(),
+      addEventListener: vi.fn(), removeEventListener: vi.fn(), dispatchEvent: vi.fn(),
+    })));
     vi.stubGlobal("fetch", vi.fn(async (url: string) => jsonResponse(url === "/api/generate-scaffold" ? scaffold : rejected)));
+  });
+
+  it("returns to English in student mode without requiring a teacher account", () => {
+    render(createElement(ChineseLearningPage));
+    const englishLink = screen.getByRole("link", { name: "English" });
+    const destination = new URL(englishLink.getAttribute("href")!, window.location.origin);
+    expect(destination.pathname).toBe("/");
+    expect(destination.searchParams.get("student")).toBe("1");
+  });
+
+  it("preserves the shared classroom when returning to English", () => {
+    window.history.replaceState({}, "", "/zh?student=1&classroom=shared-classroom");
+    render(createElement(ChineseLearningPage));
+    const englishLink = screen.getByRole("link", { name: "English" });
+    const destination = new URL(englishLink.getAttribute("href")!, window.location.origin);
+    expect(destination.pathname).toBe("/");
+    expect(destination.searchParams.get("student")).toBe("1");
+    expect(destination.searchParams.get("classroom")).toBe("shared-classroom");
   });
 
   afterEach(() => {
@@ -188,7 +212,7 @@ describe("Chinese beginner sentence feedback", () => {
     expect(screen.getByText("已学 2 / 5 个词")).toBeTruthy();
     expect((screen.getByRole("textbox", { name: "中文想法" }) as HTMLTextAreaElement).disabled).toBe(true);
     expect(within(screen.getByLabelText("已排列的词块")).getAllByRole("button").every((button) => (button as HTMLButtonElement).disabled)).toBe(true);
-    await act(async () => { vi.advanceTimersByTime(650); });
+    await act(async () => { vi.runOnlyPendingTimers(); });
     expect(screen.queryByText(accepted.reason)).toBeNull();
     expect(screen.queryByLabelText("已排列的词块")).toBeNull();
     expect((screen.getByRole("textbox", { name: "中文想法" }) as HTMLTextAreaElement).disabled).toBe(false);

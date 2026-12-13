@@ -49,6 +49,7 @@ function localCheck(sentence: string, targets: ChineseVocabularyWord[]): Evaluat
 }
 
 export default function ChineseLearningPage() {
+  const [englishHref, setEnglishHref] = useState("/?student=1");
   const [phase, setPhase] = useState<Phase>("setup");
   const [level, setLevel] = useState<ChineseLevel>(1);
   const [goal, setGoal] = useState<(typeof GOALS)[number]>(5);
@@ -79,6 +80,10 @@ export default function ChineseLearningPage() {
   const advanceTimer = useRef<number | null>(null);
 
   useEffect(() => {
+    const params = new URLSearchParams({ student: "1" });
+    const classroom = new URLSearchParams(window.location.search).get("classroom");
+    if (classroom) params.set("classroom", classroom);
+    setEnglishHref(`/?${params}`);
     const saved = Number(window.localStorage.getItem(RECOMMENDATION_KEY));
     if (saved === 1 || saved === 2 || saved === 3) setRecommendedLevel(saved);
     setHideImagesUntilClick(loadHideImagesUntilClick());
@@ -287,7 +292,7 @@ export default function ChineseLearningPage() {
   return <main className={styles.page} lang="zh-CN">
     <header className={styles.topbar}>
       <Link className={styles.brand} href="/zh" aria-label="Wordcraft 中文学习首页"><img src="/wordcraft-logo-transparent.png" alt="Wordcraft Classroom" /></Link>
-      <nav className={styles.languageSwitch} aria-label="语言切换"><Link href="/">English</Link><span aria-current="page">中文练习</span></nav>
+      <nav className={styles.languageSwitch} aria-label="语言切换"><Link href={englishHref}>English</Link><span aria-current="page">中文练习</span></nav>
     </header>
 
     {phase === "setup" && <div className={styles.setupShell}>

@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import Home from "./page";
 import { vocabularyById } from "@/data/content";
+import { createClassroomLink } from "@/lib/classroom-link";
 import type { VocabularyWord } from "@/types/game";
 
 const mocks = vi.hoisted(() => ({
@@ -43,6 +44,44 @@ afterEach(cleanup);
 async function openLibraryBackup() {
   fireEvent.click(await screen.findByText("Library backup", { selector: "summary" }));
 }
+
+describe("student home navigation", () => {
+  it("opens student setup from a language switch while the account check is pending", async () => {
+    window.history.replaceState({}, "", "/?student=1");
+    mocks.getUser.mockReturnValue(new Promise(() => {}));
+    render(createElement(Home));
+    expect(await screen.findByRole("heading", { name: "Join a teacher's table" })).toBeTruthy();
+    expect(screen.queryByLabelText("Email")).toBeNull();
+    expect(mocks.loadCloud).not.toHaveBeenCalled();
+  });
+
+  it("lets a student explicitly open teacher sign in and clears the student URL context", async () => {
+    window.history.replaceState({}, "", "/?student=1&classroom=old-class&source=language#setup");
+    render(createElement(Home));
+    fireEvent.click(await screen.findByRole("button", { name: "Teacher sign in" }));
+    expect(await screen.findByLabelText("Email")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Join a teacher's table" })).toBeNull();
+    expect(new URLSearchParams(window.location.search).has("student")).toBe(false);
+    expect(new URLSearchParams(window.location.search).has("classroom")).toBe(false);
+    expect(new URLSearchParams(window.location.search).get("source")).toBe("language");
+    expect(window.location.hash).toBe("#setup");
+  });
+
+  it("keeps the shared classroom when switching from English to Chinese", async () => {
+    const classroomUrl = new URL(createClassroomLink(window.location.origin, {
+      learnerLevel: "developing", wordFocus: "school", durationMinutes: 8,
+      languageCheckMode: "fast", customWords: [aWord],
+    }));
+    window.history.replaceState({}, "", `${classroomUrl.pathname}${classroomUrl.search}`);
+    render(createElement(Home));
+    const chineseLink = await screen.findByRole("link", { name: "中文" });
+    const destination = new URL(chineseLink.getAttribute("href")!, window.location.origin);
+    expect(destination.pathname).toBe("/zh");
+    expect(destination.searchParams.get("classroom")).toBe(classroomUrl.searchParams.get("classroom"));
+    expect(screen.queryByLabelText("Email")).toBeNull();
+    expect(await screen.findByText("1 class words loaded. Add your name, then start.")).toBeTruthy();
+  });
+});
 
 describe("teacher home", () => {
   it("keeps backup actions inside a compact, expandable control", async () => {
